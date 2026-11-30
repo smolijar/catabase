@@ -26,6 +26,18 @@ APPLE_KEYS = ("APPLE_CERTIFICATE", "APPLE_CERTIFICATE_PASSWORD", "APPLE_SIGNING_
 ASSET_ZIP = "Catabase-macos-universal.app.zip"
 ASSET_DMG = "Catabase-macos-universal.dmg"
 ASSET_UPDATE = "Catabase.app.tar.gz"
+TARGETS = {
+    "macos": ("universal-apple-darwin", "app,dmg"),
+    "windows": ("x86_64-pc-windows-msvc", "nsis"),
+    "linux": ("x86_64-unknown-linux-gnu", "appimage,deb"),
+}
+INSTALLERS = {
+    "windows": {"nsis/Catabase_{version}_x64-setup.exe": "Catabase-windows-x64-setup.exe"},
+    "linux": {
+        "appimage/Catabase_{version}_amd64.AppImage": "Catabase-linux-x86_64.AppImage",
+        "deb/Catabase_{version}_amd64.deb": "Catabase-linux-amd64.deb",
+    },
+}
 
 
 def run(*args, cwd=ROOT, input_text=None):
@@ -82,9 +94,9 @@ def signing_mode(env):
     return bool(apple), private
 
 
-def build_environment(plan, env):
+def build_environment(plan, env, platform="macos"):
     result = dict(env)
-    if plan["apple"]:
+    if platform == "macos" and plan["apple"]:
         missing = [key for key in APPLE_KEYS if not result.get(key, "").strip()]
         if missing or result.get("APPLE_SIGNING_IDENTITY", "").strip() == "-":
             raise ValueError("Apple signing credentials are missing from the build environment.")
@@ -93,8 +105,9 @@ def build_environment(plan, env):
         # import/notarization. Ad-hoc builds must omit these variables entirely.
         for key in (*APPLE_KEYS, "APPLE_API_ISSUER", "APPLE_API_KEY", "APPLE_API_KEY_PATH", "APPLE_KEYCHAIN_PROFILE"):
             result.pop(key, None)
-        result["APPLE_SIGNING_IDENTITY"] = "-"
-    if plan["updater"]:
+        if platform == "macos":
+            result["APPLE_SIGNING_IDENTITY"] = "-"
+    if platform == "macos" and plan["updater"]:
         if not result.get("TAURI_SIGNING_PRIVATE_KEY", "").strip():
             raise ValueError("Updater private key is missing from the build environment.")
         # An empty updater password is valid and is preserved if explicitly set.
@@ -104,12 +117,24 @@ def build_environment(plan, env):
     return result
 
 
-def build(plan_path):
-    plan = json.loads(plan_path.read_text())
-    command = ["pnpm", "tauri", "build", "--ci", "--target", "universal-apple-darwin", "--bundles", "app,dmg", "--config", str(plan_path.with_suffix(".config.json")), "--", "--locked"]
+def build(plan_path, platform):
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    if run("git", "rev-parse", "HEAD") != plan["source"]:
+        raise ValueError("Build checkout does not match the tested release commit.")
+    write_version(ROOT, plan["version"])
+    updater = platform == "macos" and plan["updater"]
+    config = {"bundle": {"createUpdaterArtifacts": updater}}
+    if updater:
+        config["plugins"] = {"updater": {"pubkey": plan["publicKey"], "endpoints": [f'https://github.com/{plan["repo"]}/releases/latest/download/latest.json']}}
+    config_path = plan_path.resolve().with_suffix(".config.json")
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    target, bundles = TARGETS[platform]
+    # Invoke the same wrapper as pnpm tauri directly on every runner. Windows
+    # installs pnpm as a command script rather than a native executable.
+    command = ["node", "scripts/tauri.mjs", "build", "--ci", "--target", target, "--bundles", bundles, "--config", str(config_path), "--", "--locked"]
     # Inherit stdout/stderr so compiler progress remains visible in Actions.
     # Signing credentials stay in the child environment, never command arguments.
-    subprocess.run(command, cwd=ROOT, env=build_environment(plan, os.environ), check=True)
+    subprocess.run(command, cwd=ROOT, env=build_environment(plan, os.environ, platform), check=True)
 
 
 def validate_signing_continuity(previous, apple, updater, public_key):
@@ -184,9 +209,9 @@ def write_version(root, version):
 def release_notes(repo, source, previous_tag, apple, updater):
     revision = f"{previous_tag}..{source}" if previous_tag else source
     commits = run("git", "log", "--format=%H%x09%s", revision).splitlines()
-    lines = [f"<!-- catabase-source: {source} -->", "", f"Universal macOS build from [{source[:7]}](https://github.com/{repo}/commit/{source}), for Apple Silicon and Intel.", ""]
-    lines += ["Developer ID signed and Apple notarized." if apple else "**Preview quality: ad-hoc signed, not Apple notarized. macOS may block this app.**"]
-    lines += ["Updater signatures are included." if updater else "In-app installation is unavailable in this build because updater signing is not configured.", "", "## Changes" if previous_tag else "## Changes in the first release", ""]
+    lines = [f"<!-- catabase-source: {source} -->", "", f"Desktop packages built from [{source[:7]}](https://github.com/{repo}/commit/{source}) for macOS (Apple Silicon and Intel), Windows x64 (setup EXE), and Linux x86_64 (AppImage and DEB).", ""]
+    lines += ["The macOS app is Developer ID signed and Apple notarized." if apple else "**The macOS preview uses ad-hoc signing and lacks Apple notarization. macOS may block this app.**"]
+    lines += ["The macOS app includes signed in-app updates." if updater else "This release uses manual updates on all platforms.", "", "## Changes" if previous_tag else "## Changes in the first release", ""]
     for commit in commits:
         sha, subject = commit.split("\t", 1)
         # Commit subjects are data, never shell input or unescaped Markdown/HTML.
@@ -238,12 +263,8 @@ def prepare(repo, plan_path):
     if updater:
         notes += f"<!-- catabase-updater-key: {hashlib.sha256(public_key.encode()).hexdigest()} -->\n"
     plan = {"repo": repo, "source": source, "tag": tag, "version": version, "previousId": previous["id"] if previous else None, "draftId": draft["id"] if draft else None, "apple": apple, "updater": updater, "publicKey": public_key if updater else None, "notes": notes}
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
     plan_path.write_text(json.dumps(plan), encoding="utf-8")
-    config = {"bundle": {"createUpdaterArtifacts": updater}}
-    if updater:
-        config["plugins"] = {"updater": {"pubkey": os.environ["TAURI_SIGNING_PUBLIC_KEY"].strip(), "endpoints": [f"https://github.com/{repo}/releases/latest/download/latest.json"]}}
-    plan_path.with_suffix(".config.json").write_text(json.dumps(config), encoding="utf-8")
-    write_version(ROOT, version)
     for key, value in (("skip", "false"), ("tag", tag), ("version", version), ("apple", str(apple).lower()), ("updater", str(updater).lower())):
         output(key, value)
     print(f"Prepared {tag} from {source[:7]}.")
@@ -280,15 +301,22 @@ def validate_updater_key(signature, public_key):
 
 def expected_assets(plan):
     names = {ASSET_ZIP, ASSET_DMG, "SHA256SUMS"}
+    for packages in INSTALLERS.values():
+        names.update(packages.values())
     if plan["updater"]:
         names.update({ASSET_UPDATE, ASSET_UPDATE + ".sig", "latest.json"})
     return names
 
 
-def validate_assets(plan, artifact_dir):
+def asset_paths(artifact_dir, names):
     paths = {path.name: path for path in artifact_dir.iterdir()}
-    if set(paths) != expected_assets(plan) or any(not path.is_file() or path.stat().st_size == 0 for path in paths.values()):
+    if set(paths) != names or any(path.is_symlink() or not path.is_file() or path.stat().st_size == 0 for path in paths.values()):
         raise ValueError("Release assets are missing, empty or unexpected.")
+    return paths
+
+
+def validate_assets(plan, artifact_dir):
+    paths = asset_paths(artifact_dir, expected_assets(plan))
     checksums = {}
     for line in paths["SHA256SUMS"].read_text().splitlines():
         match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9_.-]+)", line)
@@ -308,16 +336,11 @@ def validate_assets(plan, artifact_dir):
     return paths
 
 
-def make_assets(plan_path, artifact_dir):
-    plan = json.loads(plan_path.read_text())
-    bundle = ROOT / "target/universal-apple-darwin/release/bundle"
+def make_mac_assets(plan, bundle, artifact_dir):
     app = bundle / "macos/Catabase.app"
     with open(app / "Contents/Info.plist", "rb") as handle:
         if plistlib.load(handle)["CFBundleShortVersionString"] != plan["version"]:
             raise ValueError("Built application version differs from release version.")
-    artifact_dir.mkdir(parents=True, exist_ok=True)
-    if any(artifact_dir.iterdir()):
-        raise ValueError("Release artifact directory must be empty before packaging.")
     run("ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app), str(artifact_dir / ASSET_ZIP))
     dmgs = list((bundle / "dmg").glob("*.dmg"))
     if len(dmgs) != 1:
@@ -332,13 +355,30 @@ def make_assets(plan_path, artifact_dir):
         url = f'https://github.com/{plan["repo"]}/releases/download/{plan["tag"]}/{ASSET_UPDATE}'
         manifest = {"version": plan["version"], "notes": plan["notes"], "pub_date": datetime.now(timezone.utc).isoformat(), "platforms": {target: {"url": url, "signature": signature} for target in ("darwin-aarch64", "darwin-x86_64")}}
         (artifact_dir / "latest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    checksums = []
-    for path in sorted(artifact_dir.iterdir()):
-        if path.name == "SHA256SUMS":
-            continue
-        digest = file_hash(path)
-        checksums.append(f"{digest}  {path.name}\n")
-    (artifact_dir / "SHA256SUMS").write_text("".join(checksums))
+
+
+def make_assets(plan_path, artifact_dir, platform):
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    bundle = ROOT / "target" / TARGETS[platform][0] / "release/bundle"
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    if any(artifact_dir.iterdir()):
+        raise ValueError("Release artifact directory must be empty before packaging.")
+    if platform == "macos":
+        make_mac_assets(plan, bundle, artifact_dir)
+    else:
+        for filename, asset in INSTALLERS[platform].items():
+            path = bundle / filename.format(version=plan["version"])
+            if not path.is_file() or path.stat().st_size == 0:
+                raise ValueError(f"Missing or empty {platform} installer: {path.name}")
+            shutil.copy2(path, artifact_dir / asset)
+
+
+def finalize(plan_path, artifact_dir):
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    manifest = artifact_dir / "SHA256SUMS"
+    if not manifest.exists():
+        paths = asset_paths(artifact_dir, expected_assets(plan) - {"SHA256SUMS"})
+        manifest.write_text("".join(f"{file_hash(paths[name])}  {name}\n" for name in sorted(paths)), encoding="utf-8", newline="\n")
     validate_assets(plan, artifact_dir)
 
 
@@ -388,7 +428,8 @@ def publish(plan_path, artifact_dir):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("source", "prepare", "build", "assets", "publish"))
+    parser.add_argument("command", choices=("source", "prepare", "build", "assets", "finalize", "publish"))
+    parser.add_argument("--platform", choices=TARGETS, help="Native platform for build and assets")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "smolijar/catabase"))
     parser.add_argument("--run-id", default=os.environ.get("CI_RUN_ID"))
     parser.add_argument("--plan", type=Path, default=Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "catabase-release.json")
@@ -402,9 +443,15 @@ def main():
         elif args.command == "prepare":
             prepare(args.repo, args.plan)
         elif args.command == "build":
-            build(args.plan)
+            if not args.platform:
+                parser.error("build requires --platform")
+            build(args.plan, args.platform)
         elif args.command == "assets":
-            make_assets(args.plan, args.artifacts.resolve())
+            if not args.platform:
+                parser.error("assets requires --platform")
+            make_assets(args.plan, args.artifacts.resolve(), args.platform)
+        elif args.command == "finalize":
+            finalize(args.plan, args.artifacts.resolve())
         else:
             publish(args.plan, args.artifacts.resolve())
     except (ValueError, OSError, subprocess.CalledProcessError) as error:

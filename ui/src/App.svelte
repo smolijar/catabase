@@ -103,6 +103,7 @@
   const VIM_MODE_STORAGE_KEY = 'catabase.vimMode';
   const COPY_FORMAT_KEY = 'catabase.resultCopyFormat';
   const primaryRunModifier = /Mac/i.test(navigator.platform) ? 'metaKey' : 'ctrlKey';
+  const commandKey = primaryRunModifier === 'metaKey' ? '⌘' : 'Ctrl+';
   const [runKey, appendRunKey] = primaryRunModifier === 'metaKey' ? ['⌘↵', '⌘⇧↵'] : ['Ctrl+↵', 'Ctrl+Shift+↵'];
   const exportItems = [...exportFormats.map(format => ({ id: format, label: `Copy as ${format.toUpperCase()}` })), { id: 'export', label: 'Export…' }];
 
@@ -346,7 +347,7 @@
       ...connectionPickerItems,
       ...schemaItems.map(item => ({ id: `table:${item.schema}.${item.name}`, label: `${item.schema}.${item.name}`, detail: `${item.columns.length} columns`, group: 'Tables & views' })),
       ...pickerHistory.entries.map(entry => ({ id: `history:${entry.id}`, label: entry.query.replace(/\s+/g, ' ').slice(0, 200), title: entry.query, detail: `#${entry.id} · ${entry.durationMs} ms · ${connections.find(c => c.id === entry.connectionId)?.name ?? 'Unavailable connection'} · ${formatHistoryTime(entry.executedAt)} · ${entry.isError ? 'Error' : entry.hasResult ? 'Snapshot' : 'SQL only'}`, group: 'History', matched: true })),
-      ...(['new', 'connections', 'schema', 'history', 'activity', 'tabs', 'settings', 'find', 'format'] as const).map(id => ({ id: `command:${id}`, label: ({ new: 'New query', connections: 'Switch connection', schema: 'Browse schema', history: 'Query history', activity: 'Activity log', tabs: 'Browse open & closed tabs', settings: 'Settings', find: 'Find in SQL', format: 'Format SQL' })[id], detail: id === 'new' ? '⌘T' : id === 'find' ? '⌘F' : id === 'connections' && focusedConnectionLocked ? 'Unlock the focused tab first' : '', disabled: id === 'connections' && focusedConnectionLocked, group: 'Commands' })),
+      ...(['new', 'connections', 'schema', 'history', 'activity', 'tabs', 'settings', 'find', 'format'] as const).map(id => ({ id: `command:${id}`, label: ({ new: 'New query', connections: 'Switch connection', schema: 'Browse schema', history: 'Query history', activity: 'Activity log', tabs: 'Browse open & closed tabs', settings: 'Settings', find: 'Find in SQL', format: 'Format SQL' })[id], detail: id === 'new' ? `${commandKey}T` : id === 'find' ? `${commandKey}F` : id === 'connections' && focusedConnectionLocked ? 'Unlock the focused tab first' : '', disabled: id === 'connections' && focusedConnectionLocked, group: 'Commands' })),
       ...(statusTiming ? [{ id: 'command:query-timing', label: 'Show query timing', detail: '', group: 'Commands' }] : [])
     ];
   $: if (picker !== 'commands') pickerHistorySearch.cancel();
@@ -2631,7 +2632,7 @@
         <button class="update-badge" title={`Catabase ${updateState.update.version} is available`} on:click={openAppUpdates}><Icon name="download" size={12} /><span>Update available</span></button>
       {/if}
     </div>
-    <button class="workspace-search" aria-label="Search workspace" title="Search workspace (Cmd/Ctrl+K)" on:click={() => picker = 'commands'}><Icon name="search" size={14} /><span>Search tables, queries, connections, history…</span><kbd>⌘K</kbd></button>
+    <button class="workspace-search" aria-label="Search workspace" title="Search workspace (Cmd/Ctrl+K)" on:click={() => picker = 'commands'}><Icon name="search" size={14} /><span>Search tables, queries, connections, history…</span><kbd>{commandKey}K</kbd></button>
     <div class="toolbar-end">
       {#if operation && !activeOperation}<button class="operation-status" title="Go to the tab with this operation" on:click={() => switchTab(operation!.tabId)}>{operationText}</button>{/if}
       <ConnectionPill
@@ -3080,7 +3081,7 @@
                   {:else if tabKind !== 'query' && (!result || queryError)}
                     <button on:click={() => newQuery(resultContext?.execution.sql ?? sql, resultContext?.connectionId ?? tabConnectionId)}>Open in new query tab</button>
                   {:else if !result && !queryError && tabKind === 'query'}
-                    <p>Place the cursor in a statement and press <kbd>⌘↵</kbd>.</p>
+                    <p>Place the cursor in a statement and press <kbd>{runKey}</kbd>.</p>
                   {/if}
                 </div>
               {/if}

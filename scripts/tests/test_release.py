@@ -104,16 +104,30 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Updater private key"):
             RELEASE.build_environment(self.plan | {"updater": True}, {"TAURI_SIGNING_PRIVATE_KEY": ""})
 
-    def test_combined_signing_keeps_both_sets_and_build_streams_output(self):
+    def test_native_builds_apply_same_version_and_only_macos_configures_signing(self):
         source = dict.fromkeys(RELEASE.APPLE_KEYS, "configured") | {"TAURI_SIGNING_PRIVATE_KEY": "private", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD": ""}
-        plan = self.plan | {"apple": True, "updater": True}
-        self.assertEqual(RELEASE.build_environment(plan, source), source)
+        plan = self.plan | {"apple": True, "updater": True, "publicKey": key_fixture()}
         plan_path = self.root / "plan.json"
         plan_path.write_text(json.dumps(plan))
-        with patch.dict(os.environ, source, clear=True), patch.object(RELEASE.subprocess, "run") as runner:
-            RELEASE.build(plan_path)
-            self.assertEqual(runner.call_args.kwargs, {"cwd": RELEASE.ROOT, "env": source, "check": True})
-            self.assertEqual(runner.call_args.args[0], ["pnpm", "tauri", "build", "--ci", "--target", "universal-apple-darwin", "--bundles", "app,dmg", "--config", str(plan_path.with_suffix(".config.json")), "--", "--locked"])
+        config_path = plan_path.with_suffix(".config.json")
+        for platform, target, bundles in (
+            ("macos", "universal-apple-darwin", "app,dmg"),
+            ("windows", "x86_64-pc-windows-msvc", "nsis"),
+            ("linux", "x86_64-unknown-linux-gnu", "appimage,deb"),
+        ):
+            with self.subTest(platform=platform), patch.dict(os.environ, source, clear=True), patch.object(RELEASE, "run", return_value=SOURCE), patch.object(RELEASE, "write_version") as writer, patch.object(RELEASE.subprocess, "run") as runner:
+                RELEASE.build(plan_path, platform)
+                writer.assert_called_once_with(RELEASE.ROOT, plan["version"])
+                runner.assert_called_once_with(
+                    ["node", "scripts/tauri.mjs", "build", "--ci", "--target", target, "--bundles", bundles, "--config", str(config_path.resolve()), "--", "--locked"],
+                    cwd=RELEASE.ROOT, env=source if platform == "macos" else {}, check=True,
+                )
+                config = json.loads(config_path.read_text())
+                if platform == "macos":
+                    self.assertTrue(config["bundle"]["createUpdaterArtifacts"])
+                    self.assertEqual(config["plugins"]["updater"]["pubkey"], plan["publicKey"])
+                else:
+                    self.assertEqual(config, {"bundle": {"createUpdaterArtifacts": False}})
 
     def test_signed_release_cannot_silently_lose_or_rotate_signing(self):
         public_key = "public"
@@ -151,8 +165,10 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(runner.call_args.args[-1], f"v0.1.1..{SOURCE}")
         self.assertIn("\\<render\\>", notes)
         self.assertIn("&#64;mention", notes)
-        self.assertIn("not Apple notarized", notes)
-        self.assertIn("Updater signatures are included", notes)
+        self.assertIn("lacks Apple notarization", notes)
+        self.assertIn("macOS app includes signed in-app updates", notes)
+        self.assertIn("Windows x64", notes)
+        self.assertIn("Linux x86_64", notes)
         self.assertEqual(RELEASE.source_marker({"body": notes}), SOURCE)
 
     def test_complete_unsigned_and_update_assets_validate(self):
@@ -160,6 +176,48 @@ class ReleaseTests(unittest.TestCase):
             folder = self.assets(updater)
             self.assertEqual(set(RELEASE.validate_assets(self.plan, folder)), RELEASE.expected_assets(self.plan))
             shutil.rmtree(folder)
+
+    def test_native_packages_merge_into_one_verified_release(self):
+        plan_path = self.root / "plan.json"
+        plan_path.write_text(json.dumps(self.plan))
+        merged = self.root / "all"
+        merged.mkdir()
+        for name in (RELEASE.ASSET_ZIP, RELEASE.ASSET_DMG):
+            (merged / name).write_bytes(b"mac package")
+        for platform, target, files in (
+            ("windows", "x86_64-pc-windows-msvc", {"nsis/Catabase_0.1.2_x64-setup.exe": "Catabase-windows-x64-setup.exe"}),
+            ("linux", "x86_64-unknown-linux-gnu", {"appimage/Catabase_0.1.2_amd64.AppImage": "Catabase-linux-x86_64.AppImage", "deb/Catabase_0.1.2_amd64.deb": "Catabase-linux-amd64.deb"}),
+        ):
+            with self.subTest(platform=platform), patch.object(RELEASE, "ROOT", self.root):
+                native_dir = self.root / platform
+                for filename in files:
+                    path = self.root / "target" / target / "release/bundle" / filename
+                    path.parent.mkdir(parents=True)
+                    path.write_text(filename)
+                RELEASE.make_assets(plan_path, native_dir, platform)
+                self.assertEqual({p.name for p in native_dir.iterdir()}, set(files.values()))
+                for filename, asset in files.items():
+                    self.assertEqual((native_dir / asset).read_text(), filename)
+                    shutil.copyfile(native_dir / asset, merged / asset)
+            if platform == "windows":
+                with self.assertRaisesRegex(ValueError, "missing"):
+                    RELEASE.finalize(plan_path, merged)
+                self.assertFalse((merged / "SHA256SUMS").exists())
+        RELEASE.finalize(plan_path, merged)
+        self.assertEqual(len((merged / "SHA256SUMS").read_text().splitlines()), 5)
+        (merged / "Catabase-linux-amd64.deb").write_bytes(b"corrupt")
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            RELEASE.finalize(plan_path, merged)
+
+    def test_packages_must_match_the_planned_version_and_architecture(self):
+        plan_path = self.root / "plan.json"
+        plan_path.write_text(json.dumps(self.plan))
+        nsis = self.root / "target/x86_64-pc-windows-msvc/release/bundle/nsis"
+        nsis.mkdir(parents=True)
+        (nsis / "Catabase_0.1.1_x64-setup.exe").write_bytes(b"previous release")
+        (nsis / "Catabase_0.1.2_arm64-setup.exe").write_bytes(b"wrong architecture")
+        with patch.object(RELEASE, "ROOT", self.root), self.assertRaisesRegex(ValueError, "Missing or empty windows"):
+            RELEASE.make_assets(plan_path, self.root / "artifacts", "windows")
 
     def test_missing_extra_and_modified_assets_are_rejected(self):
         folder = self.assets()
@@ -218,9 +276,10 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(RELEASE, "run", return_value=SOURCE), patch.object(RELEASE, "git_ancestor", side_effect=[True, False, True]), patch.object(RELEASE, "tag_source", return_value="b" * 40), patch.object(RELEASE, "releases", return_value=[previous, draft]), patch.object(RELEASE, "output"), patch.object(RELEASE.CHECK, "check_versions", return_value="0.1.0"), patch.object(RELEASE, "write_version") as writer, patch.object(RELEASE, "release_notes", return_value=self.plan["notes"]), patch.object(RELEASE.subprocess, "run") as process, patch.dict(os.environ, {}, clear=True):
             process.return_value.returncode = 1
             RELEASE.prepare("smolijar/catabase", plan_path)
-            writer.assert_called_once_with(RELEASE.ROOT, "0.1.4")
-            self.assertEqual(json.loads(plan_path.read_text())["draftId"], 2)
-            self.assertFalse(json.loads(plan_path.with_suffix(".config.json").read_text())["bundle"]["createUpdaterArtifacts"])
+            writer.assert_not_called()
+            plan = json.loads(plan_path.read_text())
+            self.assertEqual(plan["draftId"], 2)
+            self.assertEqual(plan["version"], "0.1.4")
 
     def test_published_source_rerun_never_uploads_or_mutates(self):
         folder = self.assets()

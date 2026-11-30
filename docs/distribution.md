@@ -2,38 +2,45 @@
 
 ## Main → release
 
-A successful [CI](https://github.com/smolijar/catabase/actions/workflows/ci.yml) run on `main` automatically starts [Release macOS](https://github.com/smolijar/catabase/actions/workflows/release.yml). Pull requests run checks without publishing. The release workflow verifies the successful run belongs to this repository and checks out its exact commit.
+A successful CI run on `main` automatically starts the desktop release workflow. Pull requests run checks without publishing. The release workflow verifies the successful run belongs to this repository and checks out its exact commit. [CI](https://github.com/smolijar/catabase/actions/workflows/ci.yml) · [Release desktop](https://github.com/smolijar/catabase/actions/workflows/release.yml)
 
 The workflow:
 
 1. Allocates a version: the checked-in version for the first release; afterward, the next patch above the latest published release, or the checked-in version if it is higher.
 2. Updates the Cargo workspace, its lockfile package versions, UI package and Tauri configuration **inside the build checkout only**. It does not commit version bumps back to `main`.
-3. Builds one universal macOS app for Apple Silicon and Intel. Complete Apple credentials enable Developer ID signing and notarization; otherwise the app is explicitly labeled as an ad-hoc-signed preview.
-4. Verifies the app version, both architectures and its code signature, plus notarization when enabled. Produces the downloads and SHA-256 checksums.
-5. Creates a draft, uploads and verifies every asset, then publishes it as the latest GitHub release. Notes list commits since the preceding release, with commit and comparison links.
+3. Builds the universal macOS app, Windows x64 installer and Linux x86_64 packages on their respective platforms. The Mac build uses Developer ID signing and notarization when Apple credentials are configured. Other Mac builds carry an ad-hoc signature and a preview label.
+4. Verifies the Mac app's version, both architectures, code signature and, when enabled, notarization. Collects the packages for all platforms and generates a single SHA-256 checksum manifest.
+5. Creates a draft, uploads and verifies every asset, then publishes all platforms together as the latest GitHub release. Notes list commits since the preceding release, with commit and comparison links.
 
-Downloads are public on [Releases](https://github.com/smolijar/catabase/releases):
+Each release provides the following downloads. [Latest release](https://github.com/smolijar/catabase/releases/latest)
 
 | Asset | Purpose |
 | --- | --- |
 | `Catabase-macos-universal.app.zip` | Complete app bundle used by the one-line installer. |
 | `Catabase-macos-universal.dmg` | Drag-to-Applications installer. |
-| `SHA256SUMS` | Checksums; run `shasum -a 256 -c SHA256SUMS` after downloading all listed files. |
+| `Catabase-windows-x64-setup.exe` | NSIS installer for 64-bit Intel and AMD Windows PCs. |
+| `Catabase-linux-x86_64.AppImage` | Standalone Linux app for 64-bit Intel and AMD systems. |
+| `Catabase-linux-amd64.deb` | Installable package for compatible Debian and Ubuntu systems on the same architecture. |
+| `SHA256SUMS` | SHA-256 digest for every other asset in this release. |
 | `Catabase.app.tar.gz`, `.sig`, `latest.json` | Included when updater signing is configured. The manifest covers both Mac architectures. |
 
 The release tag points to the tested source commit; the packaged version is the version allocated by CI. Building that tag directly from source uses the checked-in base version unless you apply the released version yourself. The tag's release page and app version identify the distributed build.
 
-Release jobs are serialized. GitHub can coalesce pending runs during rapid pushes; all intervening commits are included in the next published changelog. A run older than the latest released source is skipped. Re-running a published source leaves its tag and artifacts untouched; a failed draft can be retried. To retry manually, supply a successful main **CI run ID** to Release macOS. A failed CI run is never eligible.
+Release workflow runs are serialized. GitHub can coalesce pending runs during rapid pushes. All intervening commits appear in the next published changelog. A run older than the latest released source is skipped. To retry a failed release manually, supply its successful main **CI run ID** to **Release desktop**. Re-running a published source leaves its tag and artifacts untouched.
 
 Workflow artifacts are retained for 14 days for diagnostics; published release downloads do not share that expiry. An incomplete upload stays a draft and never becomes the update feed. Do not manually publish incomplete drafts or move published version tags.
 
 ## Installation
 
+### macOS
+
+Open the universal DMG and drag Catabase to Applications, or use the shell installer.
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/smolijar/catabase/main/install.sh | sh
 ```
 
-The installer resolves one release version, downloads its app ZIP and checksums from that exact tag, verifies the bundle/version/architecture/signature, and installs it in `/Applications`. It refuses to replace a running app and keeps the previous app until the replacement succeeds. It does not change Catabase's data directory or remove macOS quarantine/security attributes. The [README](../README.md) also links the manual DMG download.
+The installer resolves one release version, downloads its app ZIP and checksums from that exact tag, verifies the bundle/version/architecture/signature, and installs it in `/Applications`. It refuses to replace a running app and keeps the previous app until the replacement succeeds. It does not change Catabase's data directory or remove macOS quarantine/security attributes.
 
 Run the installer as your normal user with write access to the destination. Use `--dir` to install in a different writable folder, such as your personal Applications folder.
 
@@ -44,6 +51,29 @@ curl -fsSL https://raw.githubusercontent.com/smolijar/catabase/main/install.sh |
 If Catabase is already in `~/Applications`, quit it and move `Catabase.app` to `/Applications` in Finder to use the shared location.
 
 Ad-hoc previews are **not Apple notarized**. macOS may block them; the installer does not bypass Gatekeeper. Add Apple credentials below for normal distribution.
+
+### Windows
+
+Download and run `Catabase-windows-x64-setup.exe`. To update, quit Catabase and run the installer from the new release. To verify the download, run `Get-FileHash .\Catabase-windows-x64-setup.exe -Algorithm SHA256` in PowerShell and compare the result with the matching line in that release's `SHA256SUMS`. [Latest release](https://github.com/smolijar/catabase/releases/latest)
+
+### Linux
+
+The Linux packages target x86_64 and are built on Ubuntu 22.04. Download the package you want, then run the corresponding commands from its directory. [Latest release](https://github.com/smolijar/catabase/releases/latest)
+
+**AppImage** — Give the file execute permission and launch it.
+
+```sh
+chmod +x Catabase-linux-x86_64.AppImage
+./Catabase-linux-x86_64.AppImage
+```
+
+**Debian or Ubuntu** — Install the local package with its dependencies.
+
+```sh
+sudo apt install ./Catabase-linux-amd64.deb
+```
+
+To update, quit Catabase and replace the AppImage with the new executable, or install the new Debian package with the same command. To verify either download, run `sha256sum` with its filename and compare the result with the matching line in the release's `SHA256SUMS`.
 
 ## Signing setup
 
@@ -78,7 +108,7 @@ Back up the private key and password securely; store the public `.pub` file cont
 
 ## In-app updates
 
-The app checks the published release feed and offers an update from Settings. Installation requires updater signing to be configured **in the installed build**. An older build without the public key needs one manual upgrade to a signed-updater build before future in-app installation works.
+On macOS, the app checks the published release feed and offers an update from Settings. Installation requires updater signing to be configured **in the installed build**. An older build without the public key needs one manual upgrade to a signed-updater build before future in-app installation works.
 
 Release validation checks the generated signature belongs to the configured public key (the pinned CLI otherwise only warns on a mismatch). The runtime updater cryptographically checks the archive signature against that embedded key. Feed URLs point to immutable version tags, not the moving `latest` archive. Installing an update must wait for active work to finish and save workspace drafts before relaunch. Replacing the app does not replace local connections/history; a binary downgrade alone is not a database rollback strategy.
 
@@ -86,8 +116,6 @@ Before declaring the update channel ready, test an actual older-version → newe
 
 ## Development and platform scope
 
-Use the [development checks](development.md#checks) before pushing. CI uses Node 24, pnpm 10.33.0, Rust 1.96.1 and macOS 15 runners, with checked-in lockfiles and pinned actions. It does not access saved database connections or enable live Docker/Supermaven tests.
+CI uses Node 24, pnpm 10.33.0 and Rust 1.96.1, with checked-in lockfiles and pinned actions. The release workflow uses native macOS, Windows and Linux runners to build the downloads. See the [development checks](development.md#checks).
 
 To start a new minor/major release line, raise the common version in `Cargo.toml`, `Cargo.lock`, `ui/package.json` and `src-tauri/tauri.conf.json`; `scripts/check-release-version.py` validates them. Routine main pushes do not need manual version changes.
-
-Windows and Linux packages are deferred; distribution currently targets macOS only.

@@ -12,17 +12,24 @@
 - **Workspace:** saved connections and tabs, global search, transaction history and query timings.
 - **Make it yours:** light/dark themes, connection accents, resizable panels and editor font zoom.
 
-## Install · macOS
+## Install
 
-Apple Silicon and Intel, one universal app:
+| Platform | Download | Installation |
+| --- | --- | --- |
+| macOS · Apple Silicon and Intel | [Universal DMG](https://github.com/smolijar/catabase/releases/latest/download/Catabase-macos-universal.dmg) | Open the DMG and drag Catabase to Applications. |
+| Windows · x64 | [Windows installer](https://github.com/smolijar/catabase/releases/latest/download/Catabase-windows-x64-setup.exe) | Run the installer and follow the prompts. |
+| Linux · x86_64 | [AppImage](https://github.com/smolijar/catabase/releases/latest/download/Catabase-linux-x86_64.AppImage) | Make the file executable and run it. |
+| Debian or Ubuntu · amd64 | [Debian package](https://github.com/smolijar/catabase/releases/latest/download/Catabase-linux-amd64.deb) | In the download directory, run `sudo apt install ./Catabase-linux-amd64.deb`. |
+
+On macOS, you can also install from the terminal.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/smolijar/catabase/main/install.sh | sh
 ```
 
-Installs into the shared `/Applications` folder. Quit Catabase before reinstalling. [Personal install options](docs/distribution.md#installation) · [DMG download](https://github.com/smolijar/catabase/releases/latest)
+The script installs into `/Applications`. Quit Catabase before reinstalling. macOS may block preview builds that lack Apple notarization. [Personal install options](docs/distribution.md#installation)
 
-Main pushes publish a release with a commit changelog after checks pass. The app checks for updates and offers **Update & restart** when update signing is configured. Builds without Apple notarization may be blocked by macOS; see [distribution](docs/distribution.md).
+On Windows and Linux, download the latest package to update. On macOS, builds with updater signing offer **Update & restart** in Settings. [Release notes and checksums](https://github.com/smolijar/catabase/releases/latest)
 
 ## Run from source
 
