@@ -1,6 +1,6 @@
 <p align="center"><img src="src-tauri/icons/appicon-tuxedo.svg" alt="Catabase pixel cat" width="96" height="96" /></p>
-<h1 align="center">Catabase</h1>
-<p align="center">A desktop PostgreSQL workspace. Write SQL, explore data, review changes.</p>
+<h1 align="center">Catabase — Desktop PostgreSQL Client</h1>
+<p align="center">Write SQL with schema-aware autocomplete and JOIN suggestions based on foreign keys. Edit values in the data grid and preview the generated SQL before applying changes.</p>
 <p align="center"><a href="https://github.com/smolijar/catabase/actions/workflows/ci.yml"><img src="https://github.com/smolijar/catabase/actions/workflows/ci.yml/badge.svg" alt="CI" /></a></p>
 
 ![SQL editor, schema browser and typed results](docs/images/workspace.jpg)
