@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -147,6 +148,10 @@ pub struct SchemaItem {
     pub row_keys: Vec<RowKey>,
     #[serde(default)]
     pub foreign_keys: Vec<SchemaForeignKey>,
+    #[serde(default)]
+    pub indexes: Vec<SchemaIndex>,
+    #[serde(default)]
+    pub constraints: Vec<SchemaConstraint>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -157,6 +162,31 @@ pub struct SchemaForeignKey {
     pub referenced_schema: String,
     pub referenced_table: String,
     pub referenced_columns: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaIndex {
+    pub name: String,
+    pub definition: String,
+    pub primary_key: bool,
+    pub unique: bool,
+    pub valid: bool,
+    #[serde(default)]
+    pub partial: bool,
+    #[serde(default)]
+    pub key_columns: Vec<String>,
+    #[serde(default)]
+    pub included_columns: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaConstraint {
+    pub name: String,
+    pub kind: String,
+    pub columns: Vec<String>,
+    pub definition: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -495,10 +525,10 @@ pub async fn introspect_schema_on_client(client: &PgClient) -> Result<SchemaTree
                 a.attgenerated <> '' AS generated,
                 EXISTS (
                     SELECT 1
-                    FROM pg_index i
-                    WHERE i.indrelid = c.oid
-                      AND i.indisprimary
-                      AND a.attnum = ANY(i.indkey)
+                    FROM pg_catalog.pg_constraint pk
+                    WHERE pk.conrelid = c.oid
+                      AND pk.contype = 'p'
+                      AND a.attnum = ANY(pk.conkey)
                 ) AS primary_key,
                 c.oid AS table_oid, a.attnum AS column_id, a.atttypid AS type_oid
              FROM pg_class c
@@ -542,6 +572,8 @@ pub async fn introspect_schema_on_client(client: &PgClient) -> Result<SchemaTree
                 columns: vec![column],
                 row_keys: Vec::new(),
                 foreign_keys: Vec::new(),
+                indexes: Vec::new(),
+                constraints: Vec::new(),
             });
         }
     }
@@ -587,7 +619,12 @@ pub async fn introspect_schema_on_client(client: &PgClient) -> Result<SchemaTree
         }
     }
     let table_oids = items.iter().map(|item| item.table_oid).collect::<Vec<_>>();
-    for key in load_row_keys(client, &table_oids).await? {
+    let (keys, indexes, constraints) = tokio::join!(
+        load_row_keys(client, &table_oids),
+        load_schema_indexes(client, &table_oids),
+        load_schema_constraints(client, &table_oids)
+    );
+    for key in keys? {
         if let Some(item) = items
             .iter_mut()
             .find(|item| item.schema == key.schema && item.name == key.table)
@@ -595,7 +632,112 @@ pub async fn introspect_schema_on_client(client: &PgClient) -> Result<SchemaTree
             item.row_keys.push(key);
         }
     }
+    let mut items_by_oid: HashMap<_, _> = items
+        .iter_mut()
+        .map(|item| (item.table_oid, item))
+        .collect();
+    for (oid, index) in indexes? {
+        if let Some(item) = items_by_oid.get_mut(&oid) {
+            item.indexes.push(index);
+        }
+    }
+    for (oid, constraint) in constraints? {
+        if let Some(item) = items_by_oid.get_mut(&oid) {
+            item.constraints.push(constraint);
+        }
+    }
     Ok(SchemaTree { schemas: items })
+}
+
+async fn load_schema_indexes(
+    client: &PgClient,
+    table_oids: &[u32],
+) -> Result<Vec<(u32, SchemaIndex)>, CoreError> {
+    if table_oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = client
+        .query(
+            "SELECT i.indrelid, idx.relname, pg_catalog.pg_get_indexdef(i.indexrelid),
+                    i.indisprimary, i.indisunique, i.indisvalid, cols.keys, cols.included,
+                    i.indpred IS NOT NULL
+             FROM pg_catalog.pg_index i
+             JOIN pg_catalog.pg_class idx ON idx.oid = i.indexrelid
+             CROSS JOIN LATERAL (
+                 SELECT
+                     COALESCE(array_agg(a.attname::text ORDER BY k.position)
+                         FILTER (WHERE k.position <= i.indnkeyatts), ARRAY[]::text[]) AS keys,
+                     COALESCE(array_agg(a.attname::text ORDER BY k.position)
+                         FILTER (WHERE k.position > i.indnkeyatts), ARRAY[]::text[]) AS included
+                 FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, position)
+                 JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                 WHERE a.attnum > 0 AND NOT a.attisdropped
+             ) cols
+             WHERE i.indrelid = ANY($1::oid[])
+             ORDER BY i.indrelid, i.indisprimary DESC, i.indexrelid::regclass::text",
+            &[&table_oids],
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            Some((
+                row.get(0),
+                SchemaIndex {
+                    name: row.get(1),
+                    definition: row.get::<_, Option<String>>(2)?,
+                    primary_key: row.get(3),
+                    unique: row.get(4),
+                    valid: row.get(5),
+                    partial: row.get(8),
+                    key_columns: row.get(6),
+                    included_columns: row.get(7),
+                },
+            ))
+        })
+        .collect())
+}
+
+async fn load_schema_constraints(
+    client: &PgClient,
+    table_oids: &[u32],
+) -> Result<Vec<(u32, SchemaConstraint)>, CoreError> {
+    if table_oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Attribute number 0 represents a whole-row reference in a CHECK expression.
+    let rows = client
+        .query(
+            "SELECT con.conrelid, con.conname,
+                    CASE con.contype WHEN 'c' THEN 'check' ELSE 'unique' END,
+                    pg_catalog.pg_get_constraintdef(con.oid),
+                    ARRAY(
+                        SELECT a.attname::text
+                        FROM pg_catalog.pg_attribute a
+                        WHERE a.attrelid = con.conrelid AND a.attnum > 0 AND NOT a.attisdropped
+                          AND (a.attnum = ANY(con.conkey) OR 0 = ANY(con.conkey))
+                        ORDER BY pg_catalog.array_position(con.conkey, a.attnum), a.attnum
+                    )
+             FROM pg_catalog.pg_constraint con
+             WHERE con.conrelid = ANY($1::oid[]) AND con.contype IN ('c', 'u')
+             ORDER BY con.conrelid, con.conname",
+            &[&table_oids],
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            Some((
+                row.get(0),
+                SchemaConstraint {
+                    name: row.get(1),
+                    kind: row.get(2),
+                    definition: row.get::<_, Option<String>>(3)?,
+                    columns: row.get(4),
+                },
+            ))
+        })
+        .collect())
 }
 
 pub async fn get_ddl(
@@ -671,18 +813,10 @@ pub async fn get_ddl_on_client(
         lines.push(line);
     }
 
-    let indexes = client
-        .query(
-            "SELECT pg_get_indexdef(i.indexrelid)
-             FROM pg_index i
-             WHERE i.indrelid = $1::oid
-             ORDER BY i.indisprimary DESC, i.indexrelid::regclass::text",
-            &[&object_oid],
-        )
-        .await?;
-    let index_sql = indexes
+    let index_sql = load_schema_indexes(client, &[object_oid])
+        .await?
         .into_iter()
-        .map(|row| row.get::<_, String>(0))
+        .map(|(_, index)| index.definition)
         .collect::<Vec<_>>()
         .join(";\n");
 
@@ -1111,12 +1245,14 @@ mod schema_tests {
     use super::*;
 
     #[test]
-    fn legacy_schema_items_default_to_no_foreign_keys() {
+    fn legacy_schema_items_default_to_empty_keys_indexes_and_constraints() {
         let item: SchemaItem = serde_json::from_value(json!({
             "schema": "public", "name": "properties", "kind": "table", "columns": []
         }))
         .unwrap();
         assert!(item.foreign_keys.is_empty());
+        assert!(item.indexes.is_empty());
+        assert!(item.constraints.is_empty());
     }
 
     #[test]

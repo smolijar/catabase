@@ -50,13 +50,17 @@ Saving connection details or options resets affected sessions/results, asks befo
 
 ## Write and run SQL
 
-**Run** (`Cmd/Ctrl+Enter`) executes the selection. With no selection, it executes the statement under the cursor. Besides semicolons, the editor recognizes independent queries, writes, `CREATE INDEX` statements and transaction commands separated by blank lines. CTEs remain attached to their main query or write; nested queries, insert sources, upserts, row locks, MERGE actions and set-operation operands stay together. Use semicolons for other boundaries. Explicit selections are sent as selected.
+**Run** (`Cmd/Ctrl+Enter`) executes the selection. With no selection, it executes the statement under the cursor. Besides semicolons, the editor recognizes independent queries, writes, `EXPLAIN`, `CREATE INDEX` and transaction commands separated by blank lines. CTEs and `EXPLAIN` stay attached to the statements they precede. Nested queries, insert sources, upserts, row locks, MERGE actions and set-operation operands also stay together. Use semicolons for other boundaries. Explicit selections are sent as selected.
 
 Blank lines also separate a query from a following `GRANT` or `REVOKE`. Permission statements stay together through their semicolon, including multiline privilege lists.
 
 The editor includes Find/Replace, PostgreSQL formatting and font-size shortcuts. Find overlays the editor rather than pushing SQL down. Formatting operates on the selection or the full editable draft as one undoable change; unsupported syntax leaves the draft intact.
 
 ### Schema-aware completion
+
+Expand a table in **Schema** to see its column badges. **PK** and **FK** mark primary and foreign keys. **UQ** marks columns in unique constraints or unique index keys. `UQ*` marks uniqueness limited to the rows matching a partial index's `WHERE` clause. **CHECK** marks check constraints. **IDX** marks index keys and included columns, with the column's role in the tooltip.
+
+Open **Foreign keys** for referenced tables and column pairs, including composite keys. **Constraints** shows check and unique definitions. Expand an entry under **Indexes** to read its PostgreSQL definition. Schema search also matches constraint and index names.
 
 Completion uses reflected table names, columns, keys and relationships:
 

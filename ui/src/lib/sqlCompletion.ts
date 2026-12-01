@@ -52,7 +52,7 @@ const RESERVED_IDENTIFIERS = new Set([...RESERVED, ...`all analyse analyze array
   foreign freeze grant isnull leading localtime localtimestamp notnull overlaps placing primary
   references session_user some symmetric table trailing true unique user variadic verbose`.split(/\s+/)]);
 
-function sqlIdentifier(name: string, quoted = false): string {
+export function sqlIdentifier(name: string, quoted = false): string {
   return !quoted && /^[a-z_][a-z0-9_$]*$/.test(name) && !RESERVED_IDENTIFIERS.has(name)
     ? name : `"${name.replaceAll('"', '""')}"`;
 }

@@ -108,20 +108,6 @@ button.run-button.append-run, button.run-button.append-run:hover:not(:disabled) 
 .search-field button { width: 24px; min-height: 24px; border: 0; background: transparent; padding: 0; }
 .schema-group { margin-bottom: 12px; }
 .schema-group-title { display: flex; justify-content: space-between; align-items: center; color: var(--ink-faint); font: 11px/28px var(--font-mono); letter-spacing: .08em; text-transform: uppercase; }
-.schema-item { margin: 0; padding: 0; }
-.schema-item summary { display: flex; align-items: center; gap: 4px; height: 28px; padding: 0 4px; list-style: none; cursor: pointer; border-radius: 4px; }
-.schema-item summary:hover { background: var(--surface-2); }
-.schema-item summary::-webkit-details-marker { display: none; }
-.schema-item[open] summary > .icon { transform: rotate(90deg); }
-.schema-object-name { min-width: 0; overflow: hidden; color: var(--ink); font: 12px/16px var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
-.object-kind { margin-left: auto; color: var(--ink-faint); font-size: 11px; }
-.schema-detail { display: grid; padding-left: 20px; }
-.column-row { display: flex; align-items: center; gap: 8px; min-height: 28px; font: 12px/16px var(--font-mono); }
-.column-row > span { display: flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.column-row small { margin-left: auto; color: var(--ink-muted); white-space: nowrap; }
-.key-tag, .generated-tag { font: 11px/16px var(--font-mono); padding: 0 3px; border-radius: 2px; background: var(--accent-soft); color: var(--accent); }
-.generated-tag { background: var(--surface-3); color: var(--ink-muted); }
-.ddl-button { justify-self: start; margin-top: 4px; font-size: 11px; padding: 2px 6px; min-height: 24px; }
 .history-card { display: grid; gap: 2px; border-bottom: 1px solid var(--line); padding: 6px 0; min-width: 0; }
 .history-entry-head, .history-toolbar { display: flex; align-items: center; gap: 2px; min-width: 0; }
 .history-icon-button { width: 26px; height: 26px; min-height: 26px; padding: 0; flex: 0 0 auto; border: 0; background: transparent; color: var(--ink-muted); }

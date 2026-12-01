@@ -211,6 +211,8 @@ export interface SchemaItem {
   columns: SchemaColumn[];
   rowKeys?: RowKey[];
   foreignKeys?: SchemaForeignKey[];
+  indexes?: SchemaIndex[];
+  constraints?: SchemaConstraint[];
 }
 
 export interface SchemaForeignKey {
@@ -219,6 +221,24 @@ export interface SchemaForeignKey {
   referencedSchema: string;
   referencedTable: string;
   referencedColumns: string[];
+}
+
+export interface SchemaIndex {
+  name: string;
+  definition: string;
+  primaryKey: boolean;
+  unique: boolean;
+  valid: boolean;
+  partial?: boolean;
+  keyColumns?: string[];
+  includedColumns?: string[];
+}
+
+export interface SchemaConstraint {
+  name: string;
+  kind: 'check' | 'unique';
+  columns: string[];
+  definition: string;
 }
 
 export interface ForeignKeyLookup {
@@ -260,12 +280,27 @@ export interface ExecutionTarget {
   selectedSql?: string[];
 }
 
+export interface TransactionTableActivity {
+  table: string;
+  inserted: number;
+  updated: number;
+  deleted: number;
+}
+
+export interface TransactionActivity {
+  inserted: number;
+  updated: number;
+  deleted: number;
+  tables: number;
+  byTable: TransactionTableActivity[];
+}
+
 export interface TxStatus {
   active: boolean;
   automatic?: boolean;
   startedAt?: string | null;
   transactionId?: string | null;
-  rowActivity?: { inserted: number; updated: number; deleted: number; tables: number } | null;
+  rowActivity?: TransactionActivity | null;
   completion?: TxCompletion;
 }
 

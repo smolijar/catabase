@@ -28,7 +28,13 @@
       let transaction = {
         active: transactionDemo === 'auto', automatic: transactionDemo === 'auto',
         startedAt: transactionDemo === 'auto' ? new Date(Date.now() - 15000).toISOString() : null,
-        rowActivity: transactionDemo === 'auto' ? { inserted: 3, updated: 2, deleted: 1, tables: 2 } : null
+        rowActivity: transactionDemo === 'auto' ? {
+          inserted: 3, updated: 2, deleted: 1, tables: 2,
+          byTable: [
+            { table: 'audit.book_events', inserted: 3, updated: 0, deleted: 0 },
+            { table: 'public.books', inserted: 0, updated: 2, deleted: 1 }
+          ]
+        } : null
       };
       const sql = `select
     id, title, price,
@@ -64,8 +70,25 @@ order by id;`;
       const table = (name, columns, extra = {}) => ({ schema: 'public', name, kind: 'table', columns, ...extra });
       const schema = { schemas: [
         table('authors', [column('id', 'int4', 23, true), column('name', 'text', 25)]),
-        table('books', bookColumns, { tableOid: 1000, rowKeys: [key], foreignKeys: [fk] }),
-        table('customers', [column('id', 'int4', 23, true), column('name', 'text', 25), column('joined_at', 'timestamptz', 1184)]),
+        table('books', bookColumns, {
+          tableOid: 1000, rowKeys: [key], foreignKeys: [fk],
+          constraints: [
+            { name: 'books_author_title_key', kind: 'unique', columns: ['author_id', 'title'], definition: 'UNIQUE (author_id, title) INCLUDE (price)' },
+            { name: 'books_price_check', kind: 'check', columns: ['price'], definition: 'CHECK (price >= 0)' }
+          ],
+          indexes: [
+            { name: 'books_pkey', primaryKey: true, unique: true, valid: true, keyColumns: ['id'], definition: 'CREATE UNIQUE INDEX books_pkey ON public.books USING btree (id)' },
+            { name: 'books_author_title_key', primaryKey: false, unique: true, valid: true, keyColumns: ['author_id', 'title'], includedColumns: ['price'], definition: 'CREATE UNIQUE INDEX books_author_title_key ON public.books USING btree (author_id, title) INCLUDE (price)' },
+            { name: 'books_title_idx', primaryKey: false, unique: false, valid: true, definition: 'CREATE INDEX books_title_idx ON public.books USING btree (lower(title)) WHERE in_stock' }
+          ]
+        }),
+        table('customers', [
+          column('id', 'int4', 23, true), column('name', 'text', 25), column('email', 'text', 25),
+          column('status_id', 'int4', 23), column('joined_at', 'timestamptz', 1184)
+        ], { indexes: [{
+          name: 'customers_email_unique', primaryKey: false, unique: true, valid: true, partial: true,
+          keyColumns: ['email'], definition: 'CREATE UNIQUE INDEX customers_email_unique ON public.customers USING btree (email) WHERE (status_id <> 3)'
+        }] }),
         table('order_items', [column('order_id', 'int4', 23, true), column('book_id', 'int4', 23), column('quantity', 'int4', 23)]),
         table('orders', [column('id', 'int4', 23, true), column('customer_id', 'int4', 23), column('total', 'numeric', 1700)]),
       ] };
@@ -123,6 +146,9 @@ order by id;`;
           case 'install_update': throw new Error('This browser fixture cannot install updates. Your workspace is unchanged.');
           case 'open_releases': return;
           case 'list_connections': return [connection];
+          case 'activate_connection':
+            if (args.id !== connection.id) throw new Error('Unknown fixture connection');
+            return { ...connection };
           case 'get_settings': return { poolSize: 5, supermavenEnabled: false, commitMode };
           case 'set_commit_mode':
             await new Promise(resolve => setTimeout(resolve, 300));

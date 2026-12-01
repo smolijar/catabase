@@ -261,8 +261,8 @@ async fn load_tables(
         .query(
             "SELECT c.oid, n.nspname, c.relname, a.attnum, a.attname, a.atttypid,
                 NOT a.attnotnull, a.attgenerated <> '',
-                EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid
-                        AND i.indisprimary AND a.attnum = ANY(i.indkey))
+                EXISTS (SELECT 1 FROM pg_catalog.pg_constraint pk WHERE pk.conrelid = c.oid
+                        AND pk.contype = 'p' AND a.attnum = ANY(pk.conkey))
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
          JOIN pg_attribute a ON a.attrelid = c.oid
          WHERE c.oid = ANY($1::oid[]) AND a.attnum > 0 AND NOT a.attisdropped",

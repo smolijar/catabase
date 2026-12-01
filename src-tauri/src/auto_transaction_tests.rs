@@ -505,6 +505,8 @@ async fn commit_modes_route_reads_writes_and_existing_sessions() -> Result<(), B
 #[tokio::test]
 #[ignore = "requires explicit CATABASE_TEST_CONNECTION_STORE for the saved zenbase docker connection"]
 async fn transaction_activity_counts_row_operations_across_tables() -> Result<(), Box<dyn Error>> {
+    use catabase_core::TransactionTableActivity;
+
     let (active, pool) = fixture_pool().await?;
     let client = checkout_pool_client(&pool).await?;
     client
@@ -513,6 +515,13 @@ async fn transaction_activity_counts_row_operations_across_tables() -> Result<()
          INSERT INTO pg_temp.catabase_auto_transaction_probe VALUES (2, 20, 'prior transaction')",
         )
         .await?;
+    let temp_schema: String = client
+        .query_one(
+            "SELECT nspname::text FROM pg_catalog.pg_namespace WHERE oid = pg_catalog.pg_my_temp_schema()",
+            &[],
+        )
+        .await?
+        .get(0);
     drop(client);
 
     let storage = Storage::in_memory()?;
@@ -543,15 +552,25 @@ async fn transaction_activity_counts_row_operations_across_tables() -> Result<()
         .activity
         .after_write(&session.client, session.ssl, &cancellation)
         .await?;
-    assert_eq!(
-        session.activity.totals(),
-        Some(TransactionActivity {
-            inserted: 1,
-            updated: 1,
-            deleted: 0,
-            tables: 2,
-        })
-    );
+    let mut expected = TransactionActivity {
+        inserted: 1,
+        updated: 1,
+        deleted: 0,
+        tables: 2,
+        by_table: vec![
+            TransactionTableActivity {
+                table: format!("{temp_schema}.{FIXTURE}"),
+                updated: 1,
+                ..TransactionTableActivity::default()
+            },
+            TransactionTableActivity {
+                table: format!("{temp_schema}.catabase_transaction_activity_other"),
+                inserted: 1,
+                ..TransactionTableActivity::default()
+            },
+        ],
+    };
+    assert_eq!(session.activity.totals().as_ref(), Some(&expected));
 
     session
         .client
@@ -566,15 +585,11 @@ async fn transaction_activity_counts_row_operations_across_tables() -> Result<()
         .activity
         .after_write(&session.client, session.ssl, &cancellation)
         .await?;
-    assert_eq!(
-        session.activity.totals(),
-        Some(TransactionActivity {
-            inserted: 1,
-            updated: 1,
-            deleted: 2,
-            tables: 2,
-        })
-    );
+    expected.deleted = 2;
+    for table in &mut expected.by_table {
+        table.deleted = 1;
+    }
+    assert_eq!(session.activity.totals().as_ref(), Some(&expected));
     let still_present: i64 = session
         .client
         .query_one(

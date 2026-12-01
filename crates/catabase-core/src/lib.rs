@@ -24,11 +24,12 @@ pub use explain::{DEFAULT_EXPLAIN_PREAMBLE, build_explain_sql, extract_explain_p
 pub use foreign_key_values::{ForeignKeyLookup, ForeignKeyValues, lookup_foreign_key_values};
 pub use pg::{
     ColumnMeta, CommandTimings, ConnectionStats, MetadataSource, PgCancelToken, PgClient, PgPool,
-    PooledPgClient, PrepareMode, QueryResult, QueryTimings, SchemaColumn, SchemaForeignKey,
-    SchemaItem, SchemaTree, cancel_query_token, checkout_pool_client, connect_client,
-    connection_stats, create_pool, execute_on_client, execute_on_client_cancellable,
-    execute_on_client_observed, execute_on_client_with_reflection, execute_query, get_ddl,
-    get_ddl_on_client, introspect_schema, introspect_schema_on_client, test_connection,
+    PooledPgClient, PrepareMode, QueryResult, QueryTimings, SchemaColumn, SchemaConstraint,
+    SchemaForeignKey, SchemaIndex, SchemaItem, SchemaTree, cancel_query_token,
+    checkout_pool_client, connect_client, connection_stats, create_pool, execute_on_client,
+    execute_on_client_cancellable, execute_on_client_observed, execute_on_client_with_reflection,
+    execute_query, get_ddl, get_ddl_on_client, introspect_schema, introspect_schema_on_client,
+    test_connection,
 };
 pub use reflection::ReflectionCache;
 pub use row_keys::RowKey;
@@ -45,4 +46,6 @@ pub use storage::{
     HistoryStorageStats, NewHistoryEntry, Settings, Storage,
 };
 pub use supermaven::{SupermavenClient, SupermavenCompletion, SupermavenRequest, SupermavenStatus};
-pub use transaction_activity::{TransactionActivity, TransactionActivityTracker};
+pub use transaction_activity::{
+    TransactionActivity, TransactionActivityTracker, TransactionTableActivity,
+};

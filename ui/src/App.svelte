@@ -20,7 +20,9 @@
   import HistoryEntryCard from './components/HistoryEntryCard.svelte';
   import HistoryTransactionGroup from './components/HistoryTransactionGroup.svelte';
   import ActivityPanel from './components/ActivityPanel.svelte';
+  import SchemaObject from './components/SchemaObject.svelte';
   import AppUpdates from './components/AppUpdates.svelte';
+  import TransactionActivity from './components/TransactionActivity.svelte';
   import DiagnosticDialog from './components/DiagnosticDialog.svelte';
   import ResumeConnectionDialog from './components/ResumeConnectionDialog.svelte';
   import RunBatchDialog from './components/RunBatchDialog.svelte';
@@ -39,7 +41,7 @@
   import TabsPanel from './components/TabsPanel.svelte';
   import Cat from './components/Cat.svelte';
   import WorkspacePicker from './components/WorkspacePicker.svelte';
-  import { APPEARANCE_KEY, THEME_STORAGE_KEY, connectionAppearanceDraft, readThemePreference, resolveThemePreference, workspaceAppearance, restoreAppearance, shortType } from './lib/appearance';
+  import { APPEARANCE_KEY, THEME_STORAGE_KEY, connectionAppearanceDraft, readThemePreference, resolveThemePreference, workspaceAppearance, restoreAppearance } from './lib/appearance';
   import { connectionOptions, connectionTestTimeout } from './lib/connectionOptions';
   import { hasNativeMacTitlebar } from './lib/nativeTitlebar';
   import { sameConnectionSettings } from './lib/connectionEditor';
@@ -213,6 +215,7 @@
   let diagnosticsLoading = false;
   let diagnosticsRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let txStatus: TxStatus = { active: false, startedAt: null };
+  let transactionActivityOpen = false;
   let txStatusKnown = false;
   let txCompletions = new Map<string, TxCompletion>();
 
@@ -578,7 +581,7 @@
   }
 
   $: if (diagnosticsPending && workspaceLoaded && !running && !connectionMutation && !closingWorkspace
-      && !showConnectionModal && !showUpdatePreview && !discardRunConfirmation && !timingDetails
+      && !showConnectionModal && !showUpdatePreview && !discardRunConfirmation && !timingDetails && !transactionActivityOpen
       && !picker && !explainSession && !explainOpening && !updateInstalling && !historyStorage && !queryPreparing && !reconnectReview && !exportSource) {
     diagnosticsPending = false;
     diagnosticsOpen = true;
@@ -1026,14 +1029,15 @@
 
   function groupSchemaItems(items: SchemaItem[], search: string): SchemaGroup[] {
     const term = search.trim().toLowerCase();
+    const matches = (value: string) => value.toLowerCase().includes(term);
     const filtered = term
       ? items.filter(
           (item) =>
-            item.schema.toLowerCase().includes(term) ||
-            item.name.toLowerCase().includes(term) ||
-            item.columns.some(
-              (column) => column.name.toLowerCase().includes(term) || column.typeName.toLowerCase().includes(term)
-            )
+            matches(item.schema) || matches(item.name) ||
+            item.columns.some(column => matches(column.name) || matches(column.typeName)) ||
+            item.foreignKeys?.some(key => matches(key.name) || matches(`${key.referencedSchema}.${key.referencedTable}`)) ||
+            item.constraints?.some(constraint => matches(constraint.name)) ||
+            item.indexes?.some(index => matches(index.name))
         )
       : items;
     const groups = new Map<string, SchemaItem[]>();
@@ -1069,7 +1073,7 @@
       try { localStorage.setItem(EDITOR_FONT_STORAGE_KEY, String(editorFontSize)); } catch { /* Keep the current session's preference. */ }
       return;
     }
-    if (showConnectionModal || showUpdatePreview || discardRunConfirmation || timingDetails || historyStorage) return;
+    if (showConnectionModal || showUpdatePreview || discardRunConfirmation || timingDetails || historyStorage || transactionActivityOpen) return;
     const inResults = hasResultsFocus(event.target);
     const tabAction = tabNavigationShortcut(event);
     if (tabAction) {
@@ -2001,6 +2005,9 @@
   }
 
   function updateTransactionStatus(next: TxStatus) {
+    if (!next.active || !next.rowActivity?.tables || next.transactionId !== txStatus.transactionId) {
+      transactionActivityOpen = false;
+    }
     if (next.completion) {
       const liveIds = new Set(tabs.flatMap(tab => tab.results).map(item => item.data?.commitFeedback?.transactionId));
       txCompletions = new Map([...txCompletions].filter(([id]) => liveIds.has(id))).set(next.completion.id, next.completion);
@@ -2760,34 +2767,19 @@
           </div>
           <label class="search-field" aria-label="Search schema">
             <Icon name="search" size={15} />
-            <input {...literalTextAttributes} placeholder="Tables, columns, types…" bind:value={schemaSearch} />
+            <input {...literalTextAttributes} placeholder="Search schema…" bind:value={schemaSearch} />
             {#if schemaSearch}<button aria-label="Clear schema search" on:click={() => (schemaSearch = '')}><Icon name="close" size={13} /></button>{/if}
           </label>
           {#if schemaLoading}<p class="empty">Loading schema...</p>{/if}
           {#if schemaError}<p class="error-text">{schemaError}</p>{/if}
           {#if !schemaLoading && schemaItems.length > 0 && schemaGroups.length === 0}
-            <div class="empty-state compact"><strong>No schema matches</strong><p>Try another table or column name.</p></div>
+            <div class="empty-state compact"><strong>No schema matches</strong><p>Try another name or type.</p></div>
           {/if}
           {#each schemaGroups as group (group.name)}
             <section class="schema-group">
               <div class="schema-group-title"><span>{group.name}</span><small>{group.items.length}</small></div>
               {#each group.items as item (`${item.schema}.${item.name}`)}
-                <details class="schema-item">
-                  <summary>
-                    <Icon name="chevron" size={14} />
-                    <span class="schema-object-name">{item.name}</span>
-                    <span class="object-kind">{item.kind}</span>
-                  </summary>
-                  <div class="schema-detail">
-                    {#each item.columns as column (column.name)}
-                      <div class="column-row">
-                        <span title={column.name}>{column.name}{#if column.primaryKey}<b class="key-tag">PK</b>{/if}{#if column.generated}<b class="generated-tag">GEN</b>{/if}</span>
-                        <small title={`${column.typeName}${column.nullable ? '' : ' · not null'}`}>{shortType(column.typeName)}</small>
-                      </div>
-                    {/each}
-                    <div class="row-actions"><button class="ddl-button" on:click={() => browseTable(item)}>Query table</button><button class="ddl-button" on:click={() => openDdl(item)}>Open DDL</button></div>
-                  </div>
-                </details>
+                <SchemaObject {item} onQuery={() => browseTable(item)} onOpenDdl={() => openDdl(item)} />
               {/each}
             </section>
           {/each}
@@ -2933,10 +2925,7 @@
             <strong>Transaction open</strong>
             <span title={txStatus.startedAt ? `Started ${formatHistoryTime(txStatus.startedAt)}` : undefined}>{transactionDuration}</span>
             {#if txStatus.rowActivity}
-              {@const { inserted, updated, deleted, tables } = txStatus.rowActivity}
-              <span role="status" title="PostgreSQL row operations, including work rolled back to a savepoint">
-                {inserted.toLocaleString()} inserted · {updated.toLocaleString()} updated · {deleted.toLocaleString()} deleted · {tables.toLocaleString()} {tables === 1 ? 'table' : 'tables'}
-              </span>
+              <TransactionActivity activity={txStatus.rowActivity} bind:detailsOpen={transactionActivityOpen} />
             {:else if txStatus.rowActivity === null}
               <span>Row counts unavailable</span>
             {/if}

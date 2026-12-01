@@ -828,6 +828,9 @@ async fn reflected_queries_have_no_metadata_round_trips_and_writes_still_revalid
             .iter()
             .any(|key| key.primary_key && key.columns == ["id"])
     );
+    assert!(templates.indexes.iter().any(|index| {
+        index.primary_key && index.unique && index.valid && index.key_columns == ["id"]
+    }));
 
     client.simple_query("SELECT 1").await?;
     *requests.lock().unwrap() = Requests::default();
