@@ -73,8 +73,22 @@ else:
             archive.writestr("Catabase.app/Contents/Info.plist", plistlib.dumps(plist))
             archive.writestr("Catabase.app/Contents/MacOS/catabase", b"fixture application; never executed")
             if extra: archive.writestr(extra, b"unexpected")
-        digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
-        (self.root / "SHA256SUMS").write_text(f"{digest}  ./{self.archive.name}\n")
+        self.write_checksum(self.archive)
+
+    def write_checksum(self, artifact):
+        digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        (self.root / "SHA256SUMS").write_text(f"{digest}  ./{artifact.name}\n")
+
+    def use_linux(self):
+        self.env.update(MOCK_OS="Linux", MOCK_ARCH="x86_64")
+        self.image = self.root / "Catabase-linux-x86_64.AppImage"
+        self.image.write_bytes(b"\x7fELF\x02\x01\x01\x00AI\x02fixture AppImage; never executed")
+        self.write_checksum(self.image)
+        if not shutil.which("sha256sum"):
+            self.mock("sha256sum", "import hashlib\nprint(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())")
+        if sys.platform == "darwin":
+            # BSD mv lacks GNU mv's --no-target-directory option.
+            self.mock("mv", "assert sys.argv[1] == '-fT'\nos.replace(*sys.argv[2:])")
 
     def run_installer(self, *arguments, success=True, use_default=False):
         if not arguments and not use_default:
@@ -96,6 +110,7 @@ else:
 
     def assert_no_staging(self):
         self.assertEqual(list(self.dest.glob(".catabase-install.*")), [])
+        self.assertFalse((self.dest / ".catabase-install.lock").exists())
 
     def test_installs_verified_app_and_pins_both_assets(self):
         result = self.run_installer()
@@ -217,9 +232,53 @@ sys.exit(subprocess.call([{real_mv!r}, *sys.argv[1:]]))
         self.assertTrue((old / "old-marker").exists())
         self.assertTrue(lock.is_dir())
 
-    def test_unsupported_os_and_relative_directory_fail(self):
-        self.env["MOCK_OS"] = "Linux"
+    def test_installs_linux_appimage_in_home_and_pins_both_assets(self):
+        self.use_linux()
+        self.run_installer(use_default=True)
+        target = self.home / ".local/bin/catabase"
+        self.assertEqual(target.read_bytes(), self.image.read_bytes())
+        self.assertTrue(os.access(target, os.X_OK))
+        base = "https://github.com/smolijar/catabase/releases"
+        self.assertEqual((self.root / "requests").read_text().splitlines(), [
+            f"{base}/latest",
+            f"{base}/download/v0.1.2/{self.image.name}",
+            f"{base}/download/v0.1.2/SHA256SUMS",
+        ])
+
+    def test_linux_update_preserves_previous_app_on_bad_download(self):
+        self.use_linux()
+        self.run_installer()
+        target = self.dest / "catabase"
+        previous = target.read_bytes()
+        self.image.write_bytes(previous + b"corrupt")
+        result = self.run_installer(success=False)
+        self.assertIn("checksum mismatch", result.stderr)
+        self.assertEqual(target.read_bytes(), previous)
+        self.assert_no_staging()
+
+        self.write_checksum(self.image)
+        self.run_installer()
+        self.assertEqual(target.read_bytes(), self.image.read_bytes())
+        self.assert_no_staging()
+
+    def test_linux_refuses_to_replace_other_files(self):
+        self.use_linux()
+        self.dest.mkdir()
+        target = self.dest / "catabase"
+        target.write_text("unrelated file")
         self.run_installer(success=False)
+        self.assertEqual(target.read_text(), "unrelated file")
+        self.assert_no_staging()
+
+    def test_unsupported_os_and_architecture_fail(self):
+        for system, architecture in [("FreeBSD", "amd64"), ("Linux", "aarch64")]:
+            with self.subTest(system=system, architecture=architecture):
+                self.env.update(MOCK_OS=system, MOCK_ARCH=architecture)
+                self.run_installer(success=False)
+                self.assertFalse((self.root / "requests").exists())
+                self.assertFalse(self.dest.exists())
+
+    def test_relative_directory_fails(self):
         self.run_installer("--dir", "relative", success=False)
         self.assertFalse(self.dest.exists())
 

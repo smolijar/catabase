@@ -54,11 +54,27 @@ Ad-hoc previews are **not Apple notarized**. macOS may block them; the installer
 
 ### Windows
 
-Download and run `Catabase-windows-x64-setup.exe`. To update, quit Catabase and run the installer from the new release. To verify the download, run `Get-FileHash .\Catabase-windows-x64-setup.exe -Algorithm SHA256` in PowerShell and compare the result with the matching line in that release's `SHA256SUMS`. [Latest release](https://github.com/smolijar/catabase/releases/latest)
+Run these commands in PowerShell on Windows x64.
+
+```powershell
+$bootstrap = curl.exe -fsSL https://raw.githubusercontent.com/smolijar/catabase/main/install.ps1
+if ($LASTEXITCODE -eq 0) { & ([scriptblock]::Create(($bootstrap -join "`n"))) }
+```
+
+The script downloads the setup executable and its SHA-256 checksum from the same release, verifies it, and opens the setup wizard. Run the command again after quitting Catabase to update. You can also download and run `Catabase-windows-x64-setup.exe` directly. [Latest release](https://github.com/smolijar/catabase/releases/latest)
 
 ### Linux
 
-The Linux packages target x86_64 and are built on Ubuntu 22.04. Download the package you want, then run the corresponding commands from its directory. [Latest release](https://github.com/smolijar/catabase/releases/latest)
+The Linux packages target x86_64 and are built on Ubuntu 22.04. Install the AppImage as your normal user with the shell installer.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/smolijar/catabase/main/install.sh | sh
+"$HOME/.local/bin/catabase"
+```
+
+The script checks the download against the release's SHA-256 checksum. Use `sh -s -- --dir /absolute/path` at the end of the pipe to choose a different directory. To update, quit Catabase and run the same installer again. If your system lacks FUSE, launch it with `"$HOME/.local/bin/catabase" --appimage-extract-and-run`. [AppImage FUSE guide](https://docs.appimage.org/user-guide/troubleshooting/fuse.html)
+
+To install from a manual download, run the commands for your package from its download directory. [Latest release](https://github.com/smolijar/catabase/releases/latest)
 
 **AppImage** — Give the file execute permission and launch it.
 

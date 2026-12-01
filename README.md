@@ -21,15 +21,22 @@
 | Linux · x86_64 | [AppImage](https://github.com/smolijar/catabase/releases/latest/download/Catabase-linux-x86_64.AppImage) | Make the file executable and run it. |
 | Debian or Ubuntu · amd64 | [Debian package](https://github.com/smolijar/catabase/releases/latest/download/Catabase-linux-amd64.deb) | In the download directory, run `sudo apt install ./Catabase-linux-amd64.deb`. |
 
-On macOS, you can also install from the terminal.
+On macOS or Linux x86_64, run this in the terminal.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/smolijar/catabase/main/install.sh | sh
 ```
 
-The script installs into `/Applications`. Quit Catabase before reinstalling. macOS may block preview builds that lack Apple notarization. [Personal install options](docs/distribution.md#installation)
+On macOS the script installs into `/Applications`. On Linux it installs the AppImage at `~/.local/bin/catabase`.
 
-On Windows and Linux, download the latest package to update. On macOS, builds with updater signing offer **Update & restart** in Settings. [Release notes and checksums](https://github.com/smolijar/catabase/releases/latest)
+On Windows x64, run this in PowerShell to download and open the setup wizard.
+
+```powershell
+$bootstrap = curl.exe -fsSL https://raw.githubusercontent.com/smolijar/catabase/main/install.ps1
+if ($LASTEXITCODE -eq 0) { & ([scriptblock]::Create(($bootstrap -join "`n"))) }
+```
+
+Quit Catabase before updating. You can run the installer again to update. On macOS, builds with updater signing also offer **Update & restart** in Settings. macOS may block preview builds that lack Apple notarization. [Installation options](docs/distribution.md#installation) · [Release notes and checksums](https://github.com/smolijar/catabase/releases/latest)
 
 ## Run from source
 
