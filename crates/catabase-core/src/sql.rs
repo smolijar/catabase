@@ -56,30 +56,8 @@ pub fn split_statements(sql: &str) -> Vec<StatementRange> {
 
         let statement_start = *start.get_or_insert(index);
 
-        if byte == b'\'' {
-            let escape_backslash = index > 0
-                && matches!(bytes[index - 1], b'e' | b'E')
-                && (index == 1
-                    || !(bytes[index - 2].is_ascii_alphanumeric() || bytes[index - 2] == b'_'));
-            index = find_single_quote_end(bytes, index + 1, escape_backslash);
-            continue;
-        }
-
-        if byte == b'"' {
-            index = find_double_quote_end(bytes, index + 1);
-            continue;
-        }
-
-        if byte == b'$'
-            && let Some(tag) = dollar_tag_at(sql, index)
-        {
-            let needle = tag.clone();
-            index += needle.len();
-            if let Some(offset) = sql[index..].find(&needle) {
-                index += offset + needle.len();
-                continue;
-            }
-            index = bytes.len();
+        if let Some(end) = quoted_sql_end(sql, index) {
+            index = end;
             continue;
         }
 
@@ -98,8 +76,8 @@ pub fn split_statements(sql: &str) -> Vec<StatementRange> {
     ranges
 }
 
-/// Editor-only boundaries for independent queries, writes, index creation,
-/// permission changes and transaction commands separated by blank lines.
+/// Editor-only boundaries for independent queries, writes, EXPLAIN, index
+/// creation, permission changes and transaction commands separated by blank lines.
 /// SQL execution and transaction validation still use semicolons exclusively.
 /// A WITH clause stays attached to its first top-level query or write. Insert
 /// sources, upserts, row locks, MERGE actions, set-operation operands, nested
@@ -121,7 +99,7 @@ pub fn split_editor_statements(sql: &str) -> Vec<StatementRange> {
                 | StatementKind::TxRollback
         ) || matches!(
             first_word.as_str(),
-            "insert" | "update" | "delete" | "merge" | "rollback"
+            "insert" | "update" | "delete" | "merge" | "rollback" | "explain"
         ) || (first_word == "create"
             && starts_create_index(&statement.text));
         if !supports_blank_lines {
@@ -138,6 +116,8 @@ pub fn split_editor_statements(sql: &str) -> Vec<StatementRange> {
         let mut previous_word = String::new();
         let mut set_operand_pending = false;
         let mut case_depth = 0usize;
+        let mut explain_query_after = None;
+        let mut explaining_create_as = false;
 
         while index < statement.end {
             let byte = bytes[index];
@@ -157,15 +137,23 @@ pub fn split_editor_statements(sql: &str) -> Vec<StatementRange> {
 
             if byte.is_ascii_alphabetic() || byte == b'_' || byte >= 128 {
                 let word_start = index;
-                while index < statement.end
-                    && (bytes[index].is_ascii_alphanumeric()
-                        || matches!(bytes[index], b'_' | b'$')
-                        || bytes[index] >= 128)
-                {
-                    index += 1;
-                }
+                index += sql_word_len(&sql[index..statement.end]);
                 if depth == 0 {
                     let word = sql[word_start..index].to_ascii_lowercase();
+                    if let Some(keyword) = explain_query_after {
+                        if word == keyword {
+                            explain_query_after = None;
+                            let query = strip_leading_comments(&sql[index..statement.end]);
+                            if query.starts_with('(')
+                                || query[..sql_word_len(query)].eq_ignore_ascii_case("execute")
+                            {
+                                command = "explain".into();
+                            }
+                        }
+                        line_breaks = 0;
+                        continue;
+                    }
+
                     let starts_query =
                         matches!(word.as_str(), "select" | "with" | "values" | "table");
                     let starts_write =
@@ -176,10 +164,22 @@ pub fn split_editor_statements(sql: &str) -> Vec<StatementRange> {
                     ) || (word == "start"
                         && classify_statement(&sql[word_start..]) == StatementKind::TxBegin);
                     let starts_permission_change = matches!(word.as_str(), "grant" | "revoke");
+                    let explain_body = if word == "explain"
+                        && (word_start == start
+                            || (line_breaks >= 2
+                                && case_depth == 0
+                                && !set_operand_pending
+                                && !matches!(previous_word.as_str(), "as" | "from" | "join")))
+                    {
+                        body_after_explain(&sql[index..statement.end])
+                    } else {
+                        None
+                    };
                     let starts_command = starts_query
                         || starts_write
                         || starts_transaction
                         || starts_permission_change
+                        || explain_body.is_some()
                         || (word == "create"
                             && starts_create_index(&sql[word_start..statement.end]));
                     // These keywords can also continue the current statement:
@@ -190,10 +190,14 @@ pub fn split_editor_statements(sql: &str) -> Vec<StatementRange> {
                         command == "insert" && previous_word == "do" && word == "update";
                     let continues_merge =
                         command == "merge" && previous_word == "then" && starts_write;
+                    let continues_create_as = explaining_create_as
+                        && word == "with"
+                        && is_create_as_data_clause(&sql[index..statement.end]);
                     let continues_command = continues_insert
                         || continues_lock
                         || continues_upsert
                         || continues_merge
+                        || continues_create_as
                         || set_operand_pending;
                     if starts_command
                         && !command.is_empty()
@@ -213,8 +217,25 @@ pub fn split_editor_statements(sql: &str) -> Vec<StatementRange> {
                         command.clear();
                         insert_source_pending = false;
                         row_lock_pending = false;
+                        explaining_create_as = false;
                     }
                     if command.is_empty() && starts_command && word != "with" {
+                        if let Some(body) = explain_body {
+                            // Scan the explained SQL with the normal query and
+                            // write rules. Cursor and CTAS headers precede it.
+                            index = statement.end - body.len();
+                            match body[..sql_word_len(body)].to_ascii_lowercase().as_str() {
+                                "create" => {
+                                    explain_query_after = Some("as");
+                                    explaining_create_as = true;
+                                }
+                                "declare" => explain_query_after = Some("for"),
+                                "" | "execute" => command = "explain".into(),
+                                _ => {}
+                            }
+                            line_breaks = 0;
+                            continue;
+                        }
                         command = word.clone();
                         insert_source_pending = word == "insert";
                     }
@@ -237,21 +258,8 @@ pub fn split_editor_statements(sql: &str) -> Vec<StatementRange> {
                         || (row_lock_pending && matches!(word.as_str(), "no" | "key"));
                     previous_word = word;
                 }
-            } else if byte == b'\'' {
-                let escape_backslash = index > 0
-                    && matches!(bytes[index - 1], b'e' | b'E')
-                    && (index == 1
-                        || !(bytes[index - 2].is_ascii_alphanumeric() || bytes[index - 2] == b'_'));
-                index = find_single_quote_end(bytes, index + 1, escape_backslash);
-            } else if byte == b'"' {
-                index = find_double_quote_end(bytes, index + 1);
-            } else if byte == b'$'
-                && let Some(tag) = dollar_tag_at(sql, index)
-            {
-                index += tag.len();
-                index = sql[index..]
-                    .find(&tag)
-                    .map_or(bytes.len(), |offset| index + offset + tag.len());
+            } else if let Some(end) = quoted_sql_end(sql, index) {
+                index = end;
             } else {
                 if byte == b'(' {
                     if depth == 0 {
@@ -268,6 +276,96 @@ pub fn split_editor_statements(sql: &str) -> Vec<StatementRange> {
         push_statement(&mut ranges, sql, start, statement.end);
     }
     ranges
+}
+
+// EXPLAIN is also an unreserved identifier. Require a recognizable target
+// after its optional modifiers before using it as a statement boundary.
+fn body_after_explain(sql: &str) -> Option<&str> {
+    let mut body = strip_leading_comments(sql);
+    if let Some(options) = body.strip_prefix('(')
+        && !starts_parenthesized_query(body)
+    {
+        body = after_explain_options(options)?;
+    } else {
+        let (word, rest) = body.split_at(sql_word_len(body));
+        if word.eq_ignore_ascii_case("analyze") || word.eq_ignore_ascii_case("analyse") {
+            body = strip_leading_comments(rest);
+        }
+        let (word, rest) = body.split_at(sql_word_len(body));
+        if word.eq_ignore_ascii_case("verbose") {
+            body = strip_leading_comments(rest);
+        }
+    }
+    let word = body[..sql_word_len(body)].to_ascii_lowercase();
+    (matches!(
+        word.as_str(),
+        "select"
+            | "with"
+            | "values"
+            | "table"
+            | "insert"
+            | "update"
+            | "delete"
+            | "merge"
+            | "execute"
+            | "declare"
+            | "create"
+    ) || starts_parenthesized_query(body))
+    .then_some(body)
+}
+
+fn starts_parenthesized_query(mut sql: &str) -> bool {
+    if !sql.starts_with('(') {
+        return false;
+    }
+    while let Some(rest) = sql.strip_prefix('(') {
+        sql = strip_leading_comments(rest);
+    }
+    let word = sql[..sql_word_len(sql)].to_ascii_lowercase();
+    matches!(word.as_str(), "select" | "with" | "values" | "table")
+}
+
+fn after_explain_options(options: &str) -> Option<&str> {
+    let options = strip_leading_comments(options);
+    let bytes = options.as_bytes();
+    // Positional function arguments such as explain(1) are not option lists.
+    let first = *bytes.first()?;
+    if !(first.is_ascii_alphabetic() || matches!(first, b'_' | b'"')) {
+        return None;
+    }
+    let mut index = 0;
+    while let Some(&byte) = bytes.get(index) {
+        index = match byte {
+            b')' => return Some(strip_leading_comments(&options[index + 1..])),
+            b'(' => return None,
+            b'-' if bytes.get(index + 1) == Some(&b'-') => find_line_end(bytes, index + 2),
+            b'/' if bytes.get(index + 1) == Some(&b'*') => find_block_comment_end(bytes, index + 2),
+            _ => quoted_sql_end(options, index).unwrap_or(index + 1),
+        };
+    }
+    None
+}
+
+fn is_create_as_data_clause(sql_after_with: &str) -> bool {
+    let sql = strip_leading_comments(sql_after_with);
+    let (word, rest) = sql.split_at(sql_word_len(sql));
+    let data = if word.eq_ignore_ascii_case("no") {
+        strip_leading_comments(rest)
+    } else {
+        sql
+    };
+    let (word, rest) = data.split_at(sql_word_len(data));
+    // WITH data AS (...) or WITH data(...) AS (...) starts a separate CTE.
+    let rest = strip_leading_comments(rest);
+    word.eq_ignore_ascii_case("data")
+        && !rest.starts_with('(')
+        && !rest[..sql_word_len(rest)].eq_ignore_ascii_case("as")
+}
+
+fn sql_word_len(sql: &str) -> usize {
+    sql.bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | 128..=255))
+        .count()
 }
 
 fn starts_create_index(sql: &str) -> bool {
@@ -479,6 +577,30 @@ fn find_block_comment_end(bytes: &[u8], mut index: usize) -> usize {
     bytes.len()
 }
 
+fn quoted_sql_end(sql: &str, index: usize) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    match bytes[index] {
+        b'\'' => {
+            let escape_backslash = index > 0
+                && matches!(bytes[index - 1], b'e' | b'E')
+                && (index == 1
+                    || !(bytes[index - 2].is_ascii_alphanumeric() || bytes[index - 2] == b'_'));
+            Some(find_single_quote_end(bytes, index + 1, escape_backslash))
+        }
+        b'"' => Some(find_double_quote_end(bytes, index + 1)),
+        b'$' => {
+            let tag = dollar_tag_at(sql, index)?;
+            let content = index + tag.len();
+            Some(
+                sql[content..]
+                    .find(&tag)
+                    .map_or(bytes.len(), |offset| content + offset + tag.len()),
+            )
+        }
+        _ => None,
+    }
+}
+
 fn find_single_quote_end(bytes: &[u8], mut index: usize, escape_backslash: bool) -> usize {
     while index < bytes.len() {
         if escape_backslash && bytes[index] == b'\\' {
@@ -684,7 +806,7 @@ SELECT name FROM LANDLORDS"#;
     }
 
     #[test]
-    fn editor_splits_independent_writes_from_any_starting_command() {
+    fn editor_splits_independent_commands_on_blank_lines() {
         let commands = [
             "SELECT 'č🐈' AS label",
             "UPDATE cats SET name = 'Milo' RETURNING *",
@@ -694,6 +816,8 @@ SELECT name FROM LANDLORDS"#;
             "CREATE INDEX cats_name_idx ON cats (name)",
             "create unique index CONCURRENTLY if not exists idx_items_access_token on items (access_token)",
             "ROLLBACK TO SAVEPOINT checkpoint",
+            "EXPLAIN SELECT 1",
+            "EXPLAIN (ANALYZE, FORMAT JSON)\r\n\r\nINSERT INTO cats\r\n\r\nSELECT * FROM kittens",
         ];
         for first in commands {
             for second in commands {
@@ -856,6 +980,57 @@ SELECT name FROM LANDLORDS"#;
             "INSERT INTO example\n\nSELECT 1",
         ] {
             assert_eq!(split_editor_statements(sql), split_statements(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn editor_keeps_explain_attached_to_its_target() {
+        for explain in [
+            "EXPLAIN\n\nSELECT 1\n\nUNION ALL\n\nSELECT 2",
+            "explain analyse /* note */ verbose\n\nTABLE cats",
+            "EXPLAIN (COSTS OFF /* ) */, FORMAT 'JSON')\n\nWITH a AS (SELECT 1)\n\nSELECT * FROM a",
+            "EXPLAIN (FORMAT JSON)\n\n(SELECT 1)",
+            "EXPLAIN (SELECT 1)",
+            "EXPLAIN EXECUTE saved(1)",
+            "EXPLAIN DECLARE c CURSOR FOR\n\nSELECT 1",
+            "EXPLAIN CREATE\n\nTABLE t AS\n\nSELECT 1\n\nWITH NO DATA",
+            "EXPLAIN CREATE MATERIALIZED VIEW v AS\n\n(SELECT 1)\n\nWITH DATA",
+        ] {
+            for sql in [
+                format!("{explain}\n\nSELECT 3;"),
+                format!("SELECT 0\n\n{explain}\n\nSELECT 3;"),
+            ] {
+                let ranges = split_editor_statements(&sql);
+                let index = usize::from(sql.starts_with("SELECT 0"));
+                assert_eq!(ranges.len(), index + 2, "{sql}");
+                assert_eq!(ranges[index].text, explain, "{sql}");
+                assert_eq!(ranges[index + 1].text, "SELECT 3;", "{sql}");
+                assert_eq!(split_statements(&sql).len(), 1, "{sql}");
+            }
+        }
+
+        let explain = "EXPLAIN CREATE TABLE t AS SELECT 1";
+        let cte = "WITH data(n) AS (VALUES(2))\n\nSELECT * FROM data";
+        let ranges = split_editor_statements(&format!("{explain}\n\n{cte}"));
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges[0].text, explain);
+        assert_eq!(ranges[1].text, cte);
+    }
+
+    #[test]
+    fn editor_does_not_treat_explain_identifiers_as_commands() {
+        for query in [
+            "SELECT\n\nexplain FROM cats",
+            "SELECT 1 AS\n\nexplain",
+            "SELECT * FROM\n\nexplain",
+            "SELECT\n\nexplain(1)",
+            "SELECT\n\nexplain(costs) FROM cats",
+        ] {
+            let sql = format!("{query}\n\nSELECT 2;");
+            let ranges = split_editor_statements(&sql);
+            assert_eq!(ranges.len(), 2, "{sql}");
+            assert_eq!(ranges[0].text, query, "{sql}");
+            assert_eq!(ranges[1].text, "SELECT 2;", "{sql}");
         }
     }
 

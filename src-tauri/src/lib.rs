@@ -2130,6 +2130,30 @@ mod tests {
         assert_eq!(target.start, cursor);
     }
 
+    #[tokio::test]
+    async fn editor_cursor_keeps_select_and_explain_separate() {
+        let select = "select pg_sleep(5)";
+        let explain = "EXPLAIN (ANALYZE, COSTS, VERBOSE, BUFFERS, FORMAT JSON)\nselect 1;";
+        let sql = format!("select 'ž🐈';\n\nbegin\n\n  {select}\n\n\n\n\n\n{explain}");
+        let ranges = split_sql(sql.clone(), None).await.unwrap();
+        assert_eq!(
+            ranges
+                .iter()
+                .map(|range| range.text.as_str())
+                .collect::<Vec<_>>(),
+            ["select 'ž🐈';", "begin", select, explain]
+        );
+
+        let select_start = sql.find(select).unwrap();
+        let cursor = sql[..select_start + select.len()].encode_utf16().count();
+        assert_eq!(ranges[2].end, cursor);
+        assert!(ranges[3].start > cursor);
+
+        let explain_body = sql.rfind("select 1;").unwrap();
+        let cursor = sql[..explain_body].encode_utf16().count();
+        assert!(ranges[3].start <= cursor && cursor < ranges[3].end);
+    }
+
     #[test]
     fn replay_rejects_transaction_escape_and_explicit_mutations() {
         assert!(validate_replay_sql("select 1").is_ok());
