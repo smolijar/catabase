@@ -5,7 +5,7 @@ import { createServer } from 'vite';
 import type { ViteDevServer } from 'vite';
 
 let server: ViteDevServer;
-let renderDialog: () => string;
+let renderDialog: (initialConnectionId?: string) => string;
 let renderBatch: (statements: string[]) => string;
 
 before(async () => {
@@ -15,8 +15,8 @@ before(async () => {
   const { render } = await server.ssrLoadModule('svelte/server');
   const connection = { id: 'production', name: 'Production <admin>', username: 'postgres', password: 'must-not-render-secret', database: 'production_db', host: 'prod.example.invalid', port: 5432, ssl: true };
   const appearance = { color: 'red', environment: 'PROD ROOT' };
-  renderDialog = () => render(Dialog, { props: {
-    connections: [connection], initialConnectionId: 'production', appearances: { production: appearance },
+  renderDialog = (initialConnectionId = 'production') => render(Dialog, { props: {
+    connections: [connection], initialConnectionId, appearances: { production: appearance },
     statements: ['select 42;'], themeKey: 'tuxedo', onConfirm: () => {}, onClose: () => {}
   } }).body;
   renderBatch = statements => render(Batch, { props: {
@@ -43,5 +43,15 @@ test('connection review exposes environment, color and exact target without cred
   assert.match(html, /Production &lt;admin(?:>|&gt;)/);
   assert.doesNotMatch(html, /<admin>/);
   assert.doesNotMatch(html, /must-not-render-secret/);
-  assert.ok(html.indexOf('>Cancel</button>') < html.indexOf('>Connect &amp; run</button>'));
+  assert.ok(html.includes('>Cancel</button>'));
+});
+
+test('connection review gives initial focus to an enabled Connect & run button', () => {
+  const autofocusButtons = renderDialog().match(/<button\b[^>]*\sautofocus(?=[\s=>])[^>]*>/g) ?? [];
+  assert.equal(autofocusButtons.length, 1);
+  assert.match(autofocusButtons[0], /\sclass="primary\b/);
+
+  const unavailable = renderDialog('missing-connection');
+  assert.doesNotMatch(unavailable, /<button\b[^>]*\sautofocus(?=[\s=>])/);
+  assert.match(unavailable, /<button\b(?=[^>]*\sclass="primary\b)[^>]*\sdisabled(?=[\s=>])/);
 });

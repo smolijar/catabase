@@ -1,7 +1,7 @@
 # gui-app Specification
 
 ## Purpose
-Catabase GUI provides PostgreSQL query workspace: connection management, schema exploration, SQL editing, result viewing, history, export, inline edits, transactions, and AI-assisted SQL completion.
+Catabase GUI provides a PostgreSQL query workspace with connection management, schema exploration, SQL editing, result viewing, history, export, inline edits, transactions, and schema-aware SQL completion.
 
 ## Requirements
 
@@ -69,7 +69,7 @@ GUI MUST let user create, edit, test, activate, and delete PostgreSQL connection
 - **AND** active SQL client closes if deleted connection was active.
 
 ### Requirement: Settings and status
-GUI MUST expose pool size and AI model settings, plus live status.
+GUI MUST expose pool size settings and live status.
 
 #### Scenario: Save pool size
 - **WHEN** user submits pool size in Settings
@@ -77,14 +77,9 @@ GUI MUST expose pool size and AI model settings, plus live status.
 - **AND** active SQL client resets
 - **AND** status flash confirms saved size.
 
-#### Scenario: Select AI model
-- **WHEN** user selects AI model
-- **THEN** model value is validated and persisted
-- **AND** status flash shows selected model or default.
-
 #### Scenario: Status bar render
 - **WHEN** app state changes
-- **THEN** status bar shows active connection or no connection, pool stats or pool size, schema state, AI state, and transient flash message.
+- **THEN** status bar shows active connection or no connection, pool stats or pool size, schema state, and transient flash message.
 
 #### Scenario: Connection stats polling
 - **WHEN** active connection exists
@@ -338,30 +333,12 @@ GUI MUST manage Playground, DDL, update-preview, and history tabs with Monaco mo
 - **WHEN** window unloads
 - **THEN** GUI sends current Playground content to draft save endpoint.
 
-### Requirement: SQL completions and AI completion
-GUI MUST provide local schema-aware SQL completions and opt-in Supermaven inline completion using the official Neovim agent protocol.
+### Requirement: SQL completion
+GUI MUST provide local schema-aware SQL completions.
 
 #### Scenario: Schema completion update
 - **WHEN** schema refresh succeeds
 - **THEN** GUI updates Monaco SQL completions from cached schemas.
-
-#### Scenario: AI status check
-- **WHEN** app starts and every 2 seconds after
-- **THEN** GUI reads local agent status without making a database request
-- **AND** Settings shows off, starting/connecting, activation, ready or error.
-
-#### Scenario: Explicit enable and activation
-- **WHEN** the user enables Supermaven in Settings (off by default)
-- **THEN** the backend downloads the official agent, verifies its SHA-256 checksum and starts it outside project directories
-- **AND** any required sign-in or free-tier action is user initiated.
-
-#### Scenario: AI completion request
-- **WHEN** an enabled, focused, editable SQL tab triggers inline completion
-- **THEN** GUI debounces the active draft and translates the UTF-16 cursor offset to agent UTF-8 bytes
-- **AND** a bounded active-connection schema reference supplies table/column types, primary/unique keys and foreign keys in a neutral virtual document, never executed SQL
-- **AND** no connection credentials, result rows or other tabs are added
-- **AND** Tab accepts ghost text and Escape dismisses it
-- **AND** cancelled, stale, unsupported destructive edits and provably unknown new table/column references are ignored; local schema completion remains independent.
 
 ### Requirement: Keyboard shortcuts and commands
 GUI MUST support primary keyboard shortcuts.

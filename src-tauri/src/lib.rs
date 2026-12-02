@@ -18,11 +18,11 @@ use std::{
 
 use catabase_core::{
     ApplyUpdatesResult, BatchStatement, CommandTimings, CommitMode, ConnectionFields,
-    ConnectionInput, ConnectionRecord, ConnectionStats, CoreError, ForeignKeyLookup,
-    ForeignKeyValues, HistoryPage, HistoryStats, HistoryStorageStats, PgClient, PgErrorInfo,
-    PgPool, PooledPgClient, QueryCancellation, QueryResult, ReflectionCache, RowUpdate, SchemaTree,
-    Settings, StatementHistory, StatementKind, StatementRange, Storage, SupermavenClient,
-    SupermavenCompletion, SupermavenRequest, SupermavenStatus, TransactionActivity,
+    ConnectionInput, ConnectionRecord, ConnectionStats, CoreError, DEFAULT_AUTO_LIMIT_ROWS,
+    ForeignKeyLookup, ForeignKeyValues, HistoryPage, HistoryStats, HistoryStorageStats, PgClient,
+    PgErrorInfo, PgPool, PooledPgClient, QueryCancellation, QueryResult, ReflectionCache,
+    ResultLimits, RowUpdate, SchemaSnapshot, SchemaTree, Settings, SkippedHistorySnapshot,
+    StatementHistory, StatementKind, StatementRange, Storage, TransactionActivity,
     TransactionActivityTracker, apply_row_updates_observed as apply_rows,
     build_connection_url as build_url, checkout_pool_client, classify_statement,
     connection_stats as load_connection_stats, create_pool, execute_on_client_observed,
@@ -45,7 +45,6 @@ struct AppState {
     tx: Mutex<Option<TxSession>>,
     cancels: Mutex<HashMap<String, CancelEntry>>,
     exports: Mutex<HashMap<String, ExportFile>>,
-    supermaven: Arc<SupermavenClient>,
     updates: updater::UpdateState,
     exit_guard_enabled: AtomicBool,
     exit_confirmed: AtomicBool,
@@ -54,6 +53,7 @@ struct AppState {
 #[derive(Clone)]
 struct ActivePool {
     connection_id: String,
+    connection_updated_at: String,
     pool_size: u32,
     pool: PgPool,
     reflection: Arc<ReflectionCache>,
@@ -95,7 +95,7 @@ struct QueryRun<'a> {
     sql: &'a str,
     query_token: &'a str,
     offset: usize,
-    page_size: usize,
+    page_size: Option<usize>,
     read_only_replay: bool,
 }
 
@@ -166,6 +166,8 @@ struct QueryExecution {
     commit_feedback: Option<CommitFeedback>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     history_entry_ids: Vec<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped_history_snapshot: Option<SkippedHistorySnapshot>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     statements: Vec<BatchStatement>,
 }
@@ -176,6 +178,7 @@ impl From<QueryResult> for QueryExecution {
             result,
             commit_feedback: None,
             history_entry_ids: Vec::new(),
+            skipped_history_snapshot: None,
             statements: Vec::new(),
         }
     }
@@ -192,6 +195,7 @@ impl QueryExecution {
         Self {
             result,
             history_entry_ids: Vec::new(),
+            skipped_history_snapshot: None,
             statements: Vec::new(),
             commit_feedback: Some(CommitFeedback {
                 outcome,
@@ -446,6 +450,15 @@ async fn get_settings(state: State<'_, AppState>) -> Result<Settings, AppError> 
 }
 
 #[tauri::command]
+async fn set_result_limits(
+    state: State<'_, AppState>,
+    limits: ResultLimits,
+) -> Result<ResultLimits, AppError> {
+    let _workspace = state.updates.workspace_operation()?;
+    state.storage.set_result_limits(limits).map_err(Into::into)
+}
+
+#[tauri::command]
 async fn set_commit_mode(
     state: State<'_, AppState>,
     mode: CommitMode,
@@ -472,21 +485,6 @@ async fn set_pool_size(
     reset_pool(&state).await;
     emit_pool_reset(&app);
     Ok(normalized)
-}
-
-#[tauri::command]
-async fn set_supermaven_enabled(
-    state: State<'_, AppState>,
-    enabled: bool,
-) -> Result<SupermavenStatus, AppError> {
-    let _workspace = state.updates.workspace_operation()?;
-    if !enabled {
-        let status = state.supermaven.set_enabled(false).await?;
-        state.storage.set_supermaven_enabled(false)?;
-        return Ok(status);
-    }
-    state.storage.set_supermaven_enabled(true)?;
-    state.supermaven.set_enabled(true).await.map_err(Into::into)
 }
 
 #[tauri::command]
@@ -522,7 +520,7 @@ async fn execute_query(
     sql: String,
     query_token: String,
     offset: u32,
-    page_size: u32,
+    page_size: Option<u32>,
     connection_id: Option<String>,
     read_only_replay: Option<bool>,
     capture_batch_results: Option<bool>,
@@ -532,6 +530,14 @@ async fn execute_query(
     // context with the exact statement once execution begins.
     let _diagnostic_query = diagnostics::track_query(&app, &sql);
     let command_start = Instant::now();
+    let read_only_replay = read_only_replay.unwrap_or(false);
+    // Load more and paged exports use an explicit batch size.
+    let page_size = if read_only_replay {
+        Some(page_size.unwrap_or(DEFAULT_AUTO_LIMIT_ROWS))
+    } else {
+        let limits = state.storage.result_limits()?;
+        limits.auto_limit_enabled.then_some(limits.auto_limit_rows)
+    };
     let cancellation = begin_operation(&state, &query_token).await;
     let outcome = async {
         let (active, pool) = cancellation
@@ -558,19 +564,24 @@ async fn execute_query(
                 sql: &sql,
                 query_token: &query_token,
                 offset: offset as usize,
-                page_size: page_size as usize,
-                read_only_replay: read_only_replay.unwrap_or(false),
+                page_size: page_size.map(|rows| rows as usize),
+                read_only_replay,
             },
         )
         .await;
 
-        let statements = history.take_batch_results().into_iter().map(|item| BatchStatement {
-            statement: editor_statement_range(&sql, item.statement),
-            ..item
-        }).collect();
+        let statements: Vec<_> = history.take_batch_results().into_iter()
+            .map(|item| BatchStatement {
+                statement: editor_statement_range(&sql, item.statement),
+                ..item
+            })
+            .collect();
         match result {
             Ok(mut execution) => {
                 execution.history_entry_ids = history.take_saved_ids();
+                if statements.is_empty() {
+                    execution.skipped_history_snapshot = history.last_skipped_snapshot();
+                }
                 execution.statements = statements;
                 let total_ms = command_start.elapsed().as_secs_f64() * 1000.0;
                 let history_ms = history.save_time_ms();
@@ -650,7 +661,7 @@ async fn apply_row_updates(
                 sql: "BEGIN",
                 query_token: &query_token,
                 offset: 0,
-                page_size: 1,
+                page_size: Some(1),
                 read_only_replay: false,
             };
             let (session, _) = begin_transaction_session(
@@ -872,7 +883,22 @@ async fn introspect_schema(
     let client = checkout_pool_client(&pool.pool)
         .await
         .map_err(AppError::from)?;
-    pool.reflection.refresh(&client).await.map_err(Into::into)
+    let tree = pool.reflection.refresh(&client).await?;
+    if let Err(error) = state.storage.save_schema_snapshot(&active, &tree) {
+        eprintln!("Could not cache schema: {error}");
+    }
+    Ok(tree)
+}
+
+#[tauri::command]
+async fn load_schema_snapshot(
+    state: State<'_, AppState>,
+    connection_id: String,
+) -> Result<Option<SchemaSnapshot>, AppError> {
+    state
+        .storage
+        .schema_snapshot(&connection_id)
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -988,6 +1014,20 @@ async fn history_get_result(
 }
 
 #[tauri::command]
+async fn history_save_result(
+    state: State<'_, AppState>,
+    id: i64,
+    result: QueryResult,
+) -> Result<catabase_core::HistoryEntry, AppError> {
+    let _workspace = state.updates.workspace_operation()?;
+    let storage = state.storage.clone();
+    tauri::async_runtime::spawn_blocking(move || storage.save_history_result(id, &result))
+        .await
+        .map_err(|error| CoreError::message(error.to_string()))?
+        .map_err(Into::into)
+}
+
+#[tauri::command]
 async fn history_delete(state: State<'_, AppState>, id: i64) -> Result<(), AppError> {
     let _workspace = state.updates.workspace_operation()?;
     state.storage.history_delete(id).map_err(Into::into)
@@ -1032,42 +1072,6 @@ fn finish_exit(app: AppHandle, state: State<'_, AppState>) {
     }
     state.exit_confirmed.store(true, Ordering::Release);
     app.exit(0);
-}
-
-#[tauri::command]
-async fn supermaven_status(state: State<'_, AppState>) -> Result<SupermavenStatus, AppError> {
-    Ok(state.supermaven.status().await)
-}
-
-#[tauri::command]
-async fn supermaven_use_free(state: State<'_, AppState>) -> Result<(), AppError> {
-    let _workspace = state.updates.workspace_operation()?;
-    state
-        .supermaven
-        .use_free_version()
-        .await
-        .map_err(Into::into)
-}
-
-#[tauri::command]
-async fn supermaven_complete(
-    state: State<'_, AppState>,
-    request: SupermavenRequest,
-) -> Result<Option<SupermavenCompletion>, AppError> {
-    let _workspace = state.updates.workspace_operation()?;
-    state.supermaven.complete(request).await.map_err(Into::into)
-}
-
-#[tauri::command]
-async fn supermaven_cancel(state: State<'_, AppState>, request_id: String) -> Result<(), AppError> {
-    state.supermaven.cancel(&request_id).await;
-    Ok(())
-}
-
-#[tauri::command]
-async fn supermaven_open_activation(state: State<'_, AppState>) -> Result<(), AppError> {
-    let _workspace = state.updates.workspace_operation()?;
-    state.supermaven.open_activation().await.map_err(Into::into)
 }
 
 #[tauri::command]
@@ -1484,7 +1488,7 @@ async fn execute_with_cancel(
     sql: &str,
     query_token: &str,
     offset: usize,
-    page_size: usize,
+    page_size: Option<usize>,
 ) -> Result<QueryResult, CoreError> {
     let cancelled = register_cancel(state, query_token).await;
     let result = cancelled
@@ -1782,6 +1786,7 @@ async fn active_pool(
 
     if let Some(pool_state) = state.pool.read().await.as_ref()
         && pool_state.connection_id == active.id
+        && pool_state.connection_updated_at == active.updated_at
         && pool_state.pool_size == settings.pool_size
     {
         return Ok(pool_state.clone());
@@ -1790,6 +1795,7 @@ async fn active_pool(
     let mut pool_state = state.pool.write().await;
     if let Some(existing) = pool_state.as_ref()
         && existing.connection_id == active.id
+        && existing.connection_updated_at == active.updated_at
         && existing.pool_size == settings.pool_size
     {
         return Ok(existing.clone());
@@ -1802,6 +1808,7 @@ async fn active_pool(
 
     let active_pool = ActivePool {
         connection_id: active.id.clone(),
+        connection_updated_at: active.updated_at.clone(),
         pool_size: settings.pool_size,
         pool: pool.clone(),
         reflection: Arc::new(ReflectionCache::default()),
@@ -1932,14 +1939,6 @@ pub fn run() {
             if let Some(previous) = storage.active_connection()? {
                 storage.deactivate_connection(&previous.id)?;
             }
-            let enabled = storage.get_settings()?.supermaven_enabled;
-            let supermaven = Arc::new(SupermavenClient::new(data_dir.join("supermaven")));
-            if enabled {
-                let client = supermaven.clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = client.set_enabled(true).await;
-                });
-            }
             app.manage(AppState {
                 storage,
                 active: RwLock::new(None),
@@ -1947,7 +1946,6 @@ pub fn run() {
                 tx: Mutex::new(None),
                 cancels: Mutex::new(HashMap::new()),
                 exports: Mutex::new(HashMap::new()),
-                supermaven,
                 updates: updater::UpdateState::default(),
                 exit_guard_enabled: AtomicBool::new(false),
                 exit_confirmed: AtomicBool::new(false),
@@ -1967,11 +1965,6 @@ pub fn run() {
             updater::open_release_link,
             activate_connection,
             apply_row_updates,
-            supermaven_complete,
-            supermaven_status,
-            supermaven_use_free,
-            supermaven_cancel,
-            supermaven_open_activation,
             build_connection_url,
             cancel_query,
             connection_stats,
@@ -1989,6 +1982,7 @@ pub fn run() {
             get_settings,
             history_delete,
             history_get_result,
+            history_save_result,
             history_page,
             history_transaction_page,
             history_entries,
@@ -1999,12 +1993,13 @@ pub fn run() {
             foreign_key_values,
             list_connections,
             load_draft,
+            load_schema_snapshot,
             parse_connection_url,
             save_connection,
             save_draft,
-            set_supermaven_enabled,
             set_commit_mode,
             set_pool_size,
+            set_result_limits,
             split_sql,
             test_connection,
             tx_commit,
@@ -2194,6 +2189,7 @@ mod tests {
         .unwrap();
         let cached = ActivePool {
             connection_id: "source".into(),
+            connection_updated_at: "revision".into(),
             pool_size: 5,
             pool,
             reflection: Arc::new(ReflectionCache::default()),

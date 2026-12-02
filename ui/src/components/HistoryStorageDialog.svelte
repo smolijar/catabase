@@ -15,7 +15,7 @@
       <p>This execution references <strong>{formatBytes(historyEntryBytes(entry))}</strong> of content. Shared SQL and snapshots are stored once, not once per execution.</p>
       <dl>
         <div><dt>SQL <small>Shared by {entry.queryReferences} {entry.queryReferences === 1 ? 'execution' : 'executions'}</small></dt><dd>{formatBytes(entry.querySize)}</dd></div>
-        <div><dt>Result snapshot <small>{entry.hasResult ? `Shared by ${entry.resultReferences} ${entry.resultReferences === 1 ? 'execution' : 'executions'}` : 'No snapshot stored. Errors and results over the 256 KiB limit retain only execution details.'}</small></dt><dd>{entry.hasResult ? formatBytes(entry.resultSize ?? 0) : 'Not stored'}</dd></div>
+        <div><dt>Result snapshot <small>{entry.hasResult ? `Shared by ${entry.resultReferences} ${entry.resultReferences === 1 ? 'execution' : 'executions'}` : 'No snapshot stored. You can set the limit for future results in Settings.'}</small></dt><dd>{entry.hasResult ? formatBytes(entry.resultSize ?? 0) : 'Not stored'}</dd></div>
         <div><dt>This execution <small>Timing, connection, timestamp, errors and hash references</small></dt><dd>{formatBytes(entry.executionSize)}</dd></div>
       </dl>
       <details><summary>SHA-256 content hashes</summary><div class="hash">Query<code data-selectable-text>{entry.queryHash}</code></div>{#if entry.resultHash}<div class="hash">Response<code data-selectable-text>{entry.resultHash}</code></div>{/if}</details>

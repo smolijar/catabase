@@ -40,8 +40,14 @@ export interface ConnectionRecord extends ConnectionFields {
 
 export interface Settings {
   poolSize: number;
-  supermavenEnabled: boolean;
   commitMode: CommitMode;
+  resultLimits: ResultLimits;
+}
+
+export interface ResultLimits {
+  autoLimitEnabled: boolean;
+  autoLimitRows: number;
+  historySnapshotKib: number;
 }
 
 export type CommitMode = 'auto' | 'manual' | 'smart';
@@ -95,10 +101,17 @@ export interface BatchStatement {
   result: QueryResult | null;
   durationMs: number;
   historyEntryId: number | null;
+  skippedHistorySnapshot?: SkippedHistorySnapshot;
 }
 
 export interface QueryExecution extends QueryResult {
   statements?: BatchStatement[];
+  skippedHistorySnapshot?: SkippedHistorySnapshot;
+}
+
+export interface SkippedHistorySnapshot {
+  entryId: number;
+  limitKib: number;
 }
 
 export interface QueryTimings {
@@ -153,6 +166,7 @@ export interface HistoryEntry {
   isError: boolean;
   errorMessage?: string | null;
   hasResult: boolean;
+  skippedSnapshotLimitKib?: number;
   executedAt: string;
   startedAt?: string | null;
   queryHash: string;
@@ -259,12 +273,9 @@ export interface SchemaTree {
   schemas: SchemaItem[];
 }
 
-export interface SupermavenStatus {
-  enabled: boolean;
-  state: string;
-  message: string;
-  activationUrl?: string | null;
-  serviceTier?: string | null;
+export interface SchemaSnapshot {
+  tree: SchemaTree;
+  cachedAt: string;
 }
 
 export interface StatementRange {
@@ -308,17 +319,4 @@ export interface ConnectionStats {
   active: number;
   idle: number;
   poolSize: number;
-}
-
-export interface SupermavenRequest {
-  requestId: string;
-  documentId: string;
-  text: string;
-  schemaContext?: string;
-  position: number;
-}
-
-export interface SupermavenCompletion {
-  text: string;
-  deleteBefore: number;
 }

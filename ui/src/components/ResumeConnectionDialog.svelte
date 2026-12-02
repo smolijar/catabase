@@ -21,6 +21,11 @@
   $: connection = connections.find(connection => connection.id === selectedId);
   $: appearance = appearances[selectedId] ?? { color: 'none', environment: '' };
   $: options = connections.map(connection => ({ value: connection.id, label: `${connection.name} (${connection.username})` }));
+
+  function preventRepeatedEnter(event: KeyboardEvent) {
+    // A held Run shortcut can repeat after the dialog opens.
+    if (event.key === 'Enter' && event.repeat) event.preventDefault();
+  }
 </script>
 
 <Modal label="Connect before running" {onClose}>
@@ -43,7 +48,12 @@
       </div>
     {:else}<p class="error-text">This saved connection is no longer available. Choose another connection.</p>{/if}
     <div class="sql-context"><span>SQL to run</span><StatementPreviews {statements} {themeKey} /></div>
-    <div class="row-actions"><button class="primary" disabled={!connection} on:click={() => connection && onConfirm(connection)}><Icon name="play" size={14} />{statementCount > 2 ? `Connect & run ${statementCount} statements` : 'Connect & run'}</button></div>
+    <div class="row-actions">
+      <!-- svelte-ignore a11y_autofocus (Focus the confirmation action when this dialog opens with an available connection.) -->
+      <button class="primary" autofocus={Boolean(connection)} disabled={!connection} on:keydown={preventRepeatedEnter} on:click={() => connection && onConfirm(connection)}>
+        <Icon name="play" size={14} />{statementCount > 2 ? `Connect & run ${statementCount} statements` : 'Connect & run'}
+      </button>
+    </div>
   </div>
 </Modal>
 
@@ -64,4 +74,5 @@
   .sql-context { display: grid; gap: 6px; }
   .sql-context > span { color: var(--ink-muted); font-size: 12px; }
   .row-actions { justify-content: flex-end; }
+  .primary:focus { outline: 2px solid var(--ink); outline-offset: 3px; }
 </style>

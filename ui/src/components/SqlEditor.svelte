@@ -3,7 +3,6 @@
   import * as monaco from 'monaco-editor/esm/vs/editor/editor.api';
   import 'monaco-editor/esm/vs/editor/contrib/snippet/browser/snippetController2';
   import 'monaco-editor/esm/vs/editor/contrib/suggest/browser/suggestController';
-  import 'monaco-editor/esm/vs/editor/contrib/inlineCompletions/browser/inlineCompletions.contribution';
   // editor.api omits the standard word movement, selection and deletion commands.
   import 'monaco-editor/esm/vs/editor/contrib/wordOperations/browser/wordOperations';
   // monaco-vim uses insertLineAfter for o and O.
@@ -14,10 +13,9 @@
   import { initVimMode } from 'monaco-vim';
   import { onDestroy, onMount } from 'svelte';
   import { format } from 'sql-formatter';
-  import { schemaGroundedSql, schemaInlineIdentifierEnd, sqlCompletionContext, sqlJoinSuggestions, supermavenSchemaContext } from '../lib/sqlCompletion';
+  import { sqlCompletionContext, sqlJoinSuggestions } from '../lib/sqlCompletion';
   import type { SqlCompletionContext } from '../lib/sqlCompletion';
-  import { createInlineRequester, inlineEdit } from '../lib/supermavenInline';
-  import type { SupermavenCompletion, SupermavenRequest, ExecutionTarget, SchemaItem, StatementRange } from '../lib/types';
+  import type { ExecutionTarget, SchemaItem, StatementRange } from '../lib/types';
 
   export let value = '';
   export let readOnly = false;
@@ -25,12 +23,9 @@
   export let vimModeEnabled = false;
   export let themeKey = 'tuxedo:none';
   export let onPosition: (line: number, column: number) => void = () => {};
-  export let supermavenEnabled = false;
   export let schemaItems: SchemaItem[] = [];
   export let viewState: monaco.editor.ICodeEditorViewState | null = null;
   export let tabId: string;
-  export let supermavenComplete: ((request: SupermavenRequest) => Promise<SupermavenCompletion | null>) | undefined = undefined;
-  export let supermavenCancel: ((requestId: string) => Promise<void>) | undefined = undefined;
 
   const SQL_KEYWORDS = [
     'SELECT',
@@ -98,17 +93,10 @@
   let vimTyping = false;
   let subscription: monaco.IDisposable | undefined;
   let completionProvider: monaco.IDisposable | undefined;
-  let inlineProvider: monaco.IDisposable | undefined;
   let highlights: monaco.editor.IEditorDecorationsCollection | undefined;
   let keydownHandler: ((event: KeyboardEvent) => void) | undefined;
   let cursorSubscription: monaco.IDisposable | undefined;
   const ownerTabId = tabId;
-  let previousSchemaItems = schemaItems;
-  const inlineRequester = createInlineRequester(
-    // Build the bounded schema only after the cancellable typing debounce.
-    (request) => supermavenComplete?.({ ...request, schemaContext: supermavenSchemaContext(request.text, request.position, schemaItems) }) ?? Promise.resolve(null),
-    (requestId) => supermavenCancel?.(requestId) ?? Promise.resolve()
-  );
 
   onMount(() => {
     (window as unknown as { MonacoEnvironment: unknown }).MonacoEnvironment = {
@@ -178,11 +166,6 @@
     editor.addCommand(monaco.KeyMod.Shift | monaco.KeyCode.Tab, () => {}, vimIndentContext);
     editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.Escape, triggerSuggest);
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Space, triggerSuggest);
-    editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.Backslash, () => {
-      if (vimCommandMode || !supermavenEnabled || readOnly) return;
-      editor?.trigger('catabase', 'hideSuggestWidget', {});
-      editor?.trigger('catabase', 'editor.action.inlineSuggest.trigger', {});
-    });
     keydownHandler = (event) => {
       if (vimCommandMode || !editor?.hasTextFocus()) return;
       const isSuggestShortcut = (event.altKey && event.key === 'Escape') || ((event.metaKey || event.ctrlKey) && event.code === 'Space');
@@ -220,51 +203,14 @@
       }
     });
 
-    inlineProvider = monaco.languages.registerInlineCompletionsProvider('sql', {
-      provideInlineCompletions: async (model, position, _context, token) => {
-        if (vimCommandMode || !supermavenEnabled || readOnly || !supermavenComplete || model !== editor?.getModel() || !editor.hasTextFocus()) return { items: [] };
-        const offset = model.getOffsetAt(position);
-        const text = model.getValue();
-        if (!text.slice(0, offset).trim() || token.isCancellationRequested) return { items: [] };
-        const version = model.getVersionId();
-        const reflected = schemaItems;
-        const abort = new AbortController();
-        const cancellation = token.onCancellationRequested(() => abort.abort());
-        try {
-          const completion = await inlineRequester.request({ documentId: ownerTabId, text, position: offset }, abort.signal);
-          const current = editor?.getPosition();
-          if (!completion || abort.signal.aborted || vimCommandMode || !supermavenEnabled || readOnly || schemaItems !== reflected || model.isDisposed() || model !== editor?.getModel() || !editor?.hasTextFocus()
-            || version !== model.getVersionId() || current?.lineNumber !== position.lineNumber || current.column !== position.column) return { items: [] };
-          const edit = inlineEdit(completion, model.getLineContent(position.lineNumber), position.column);
-          if (!edit) return { items: [] };
-          const start = offset - completion.deleteBefore;
-          const end = model.getOffsetAt({ lineNumber: position.lineNumber, column: edit.endColumn });
-          let proposed = text.slice(0, start) + edit.text + text.slice(end);
-          if (!text.slice(offset, end).trim()) {
-            const identifierEnd = schemaInlineIdentifierEnd(proposed, start, reflected);
-            if (identifierEnd !== undefined && identifierEnd < start + edit.text.length) {
-              edit.text = edit.text.slice(0, identifierEnd - start);
-              proposed = text.slice(0, start) + edit.text + text.slice(end);
-            }
-          }
-          if (!edit.text.trim()) return { items: [] };
-          if (!schemaGroundedSql(proposed, start, start + edit.text.length, reflected)) return { items: [] };
-          return { items: [{ insertText: edit.text, range: new monaco.Range(position.lineNumber, edit.startColumn, position.lineNumber, edit.endColumn) }], enableForwardStability: true };
-        } finally { cancellation.dispose(); }
-      },
-      freeInlineCompletions: () => undefined
-    });
-
     return () => runShortcutOverride.dispose();
   });
 
   onDestroy(() => {
     disposeVimMode();
-    inlineRequester.cancel();
     subscription?.dispose();
     cursorSubscription?.dispose();
     completionProvider?.dispose();
-    inlineProvider?.dispose();
     highlights?.clear();
     if (keydownHandler) window.removeEventListener('keydown', keydownHandler, true);
     editor?.dispose();
@@ -296,24 +242,13 @@
   } else if (!vimModeEnabled) disposeVimMode();
   $: vimCommandMode = vimModeEnabled && !vimTyping;
   $: vimCommandContext?.set(vimCommandMode);
-  $: if (schemaItems !== previousSchemaItems) {
-    previousSchemaItems = schemaItems;
-    inlineRequester.cancel();
-    editor?.trigger('catabase', 'editor.action.inlineSuggest.hide', {});
-  }
   $: if (editor) {
-    const inlineEnabled = !vimCommandMode && supermavenEnabled && !readOnly;
     editor.updateOptions({
-      inlineSuggest: { enabled: inlineEnabled },
       quickSuggestions: vimCommandMode ? false : QUICK_SUGGESTIONS,
       suggestOnTriggerCharacters: !vimCommandMode,
       tabCompletion: vimCommandMode ? 'off' : 'on'
     });
     if (vimCommandMode) editor.trigger('catabase', 'hideSuggestWidget', {});
-    if (!inlineEnabled) {
-      inlineRequester.cancel();
-      editor.trigger('catabase', 'editor.action.inlineSuggest.hide', {});
-    }
   }
 
   function disposeVimMode() {

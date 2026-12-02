@@ -1,6 +1,6 @@
 mod cancellation;
 mod history;
-pub use history::{BatchStatement, StatementHistory, StatementObserver};
+pub use history::{BatchStatement, SkippedHistorySnapshot, StatementHistory, StatementObserver};
 pub mod conn_url;
 pub mod error;
 mod explain;
@@ -12,7 +12,6 @@ pub mod row_updates;
 pub mod sql;
 mod sql_safety;
 pub mod storage;
-pub mod supermaven;
 mod transaction_activity;
 
 pub use cancellation::QueryCancellation;
@@ -42,10 +41,10 @@ pub use sql::{
 };
 pub use sql_safety::requires_transaction;
 pub use storage::{
-    CommitMode, ConnectionInput, ConnectionRecord, HistoryEntry, HistoryPage, HistoryStats,
-    HistoryStorageStats, NewHistoryEntry, Settings, Storage,
+    CommitMode, ConnectionInput, ConnectionRecord, DEFAULT_AUTO_LIMIT_ROWS, HistoryEntry,
+    HistoryPage, HistoryStats, HistoryStorageStats, NewHistoryEntry, ResultLimits, SchemaSnapshot,
+    Settings, Storage,
 };
-pub use supermaven::{SupermavenClient, SupermavenCompletion, SupermavenRequest, SupermavenStatus};
 pub use transaction_activity::{
     TransactionActivity, TransactionActivityTracker, TransactionTableActivity,
 };

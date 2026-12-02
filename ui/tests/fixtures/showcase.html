@@ -149,7 +149,7 @@ order by id;`;
           case 'activate_connection':
             if (args.id !== connection.id) throw new Error('Unknown fixture connection');
             return { ...connection };
-          case 'get_settings': return { poolSize: 5, supermavenEnabled: false, commitMode };
+          case 'get_settings': return { poolSize: 5, commitMode };
           case 'set_commit_mode':
             await new Promise(resolve => setTimeout(resolve, 300));
             if (transactionDemo === 'save-error') throw new Error('Demo settings write failed.');
@@ -160,10 +160,10 @@ order by id;`;
           case 'tx_commit': case 'tx_rollback':
             transaction = { active: false, automatic: false, startedAt: null };
             return transaction;
-          case 'supermaven_status': return { enabled: false, state: 'off', message: 'Disabled in the documentation demo.' };
           case 'load_draft': return draft;
           case 'save_draft': case 'test_connection': return;
           case 'introspect_schema': return structuredClone(schema);
+          case 'load_schema_snapshot': return null;
           case 'connection_stats': return { active: 0, idle: 1, poolSize: 5 };
           case 'split_sql': return [{ start: 0, end: args.sql.length, text: args.sql }];
           case 'execute_query': return structuredClone(result);

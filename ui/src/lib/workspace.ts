@@ -1,5 +1,5 @@
 import type { editor } from 'monaco-editor';
-import type { AppError, ExecutionTarget, HistoryEntry, QueryResult } from './types';
+import type { AppError, ExecutionTarget, HistoryEntry, QueryResult, SkippedHistorySnapshot } from './types';
 
 export interface ResultContext {
   execution: ExecutionTarget;
@@ -25,6 +25,10 @@ export interface PendingChange {
 
 export type CellEdit = { value: unknown } | { action: 'reset' | 'default' };
 
+export interface HistorySnapshotCandidate extends SkippedHistorySnapshot {
+  result: QueryResult;
+}
+
 export interface ResultTab {
   id: string;
   context: ResultContext;
@@ -33,6 +37,7 @@ export interface ResultTab {
   originalRows: Record<string, unknown>[];
   pendingChanges: PendingChange[];
   editMode: boolean;
+  historySnapshotCandidates?: HistorySnapshotCandidate[];
   savedSnapshot?: { entryId: number; state: 'unloaded' | 'loading' | 'failed'; message?: string };
 }
 
@@ -64,8 +69,12 @@ export function createQueryTab(id: string, title: string, sql = '', connectionId
   return { id, title, kind: 'query', sql, connectionId, connectionLocked: false, viewState: null, results: [], activeResultId: null };
 }
 
-export function createResultTab(id: string, context: ResultContext, data: QueryResult | null, error: AppError | null = null): ResultTab {
-  return { id, context, data, error, originalRows: data?.rows ?? [], pendingChanges: [], editMode: false };
+export function createResultTab(
+  id: string, context: ResultContext, data: QueryResult | null, error: AppError | null = null, skippedSnapshot?: SkippedHistorySnapshot
+): ResultTab {
+  const item: ResultTab = { id, context, data, error, originalRows: data?.rows ?? [], pendingChanges: [], editMode: false };
+  if (skippedSnapshot && data) item.historySnapshotCandidates = [{ ...skippedSnapshot, result: data }];
+  return item;
 }
 
 export function placeResults(tab: WorkspaceTab, incoming: ResultTab[], append: boolean, pendingId: string | null = null): Pick<WorkspaceTab, 'results' | 'activeResultId'> {

@@ -5,6 +5,7 @@
   import type { SchemaConstraint, SchemaIndex, SchemaItem } from '../lib/types';
 
   export let item: SchemaItem;
+  export let previewOnly = false;
   export let onQuery: () => void;
   export let onOpenDdl: () => void;
 
@@ -124,7 +125,9 @@
         </ul>
       </details>
     {/if}
-    <div class="row-actions"><button class="ddl-button" on:click={onQuery}>Query table</button><button class="ddl-button" on:click={onOpenDdl}>Open DDL</button></div>
+    {#if !previewOnly}
+      <div class="row-actions"><button class="ddl-button" on:click={onQuery}>Query table</button><button class="ddl-button" on:click={onOpenDdl}>Open DDL</button></div>
+    {/if}
   </div>
 </details>
 

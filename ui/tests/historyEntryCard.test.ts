@@ -6,7 +6,7 @@ import type { ViteDevServer } from 'vite';
 import type { HistoryEntry } from '../src/lib/types.ts';
 
 let server: ViteDevServer;
-let renderCard: (entry: Partial<HistoryEntry>, grouped?: boolean) => string;
+let renderCard: (entry: Partial<HistoryEntry>, grouped?: boolean, canSaveSnapshot?: boolean) => string;
 
 before(async () => {
   server = await createServer({
@@ -15,9 +15,10 @@ before(async () => {
   });
   const { default: Card } = await server.ssrLoadModule('/src/components/HistoryEntryCard.svelte');
   const { render } = await server.ssrLoadModule('svelte/server');
-  renderCard = (entry, grouped = false) => render(Card, { props: {
+  renderCard = (entry, grouped = false, canSaveSnapshot = false) => render(Card, { props: {
     entry: { id: 1, query: 'select 1', durationMs: 1, executedAt: '2026-10-27', querySize: 8, executionSize: 10, ...entry },
-    grouped, connections: [], onCopy() {}, onCopyLog() {}, onOpen() {}, onDelete() {}
+    grouped, connections: [], onCopy() {}, onCopyLog() {}, onOpen() {}, onDelete() {},
+    onSaveSnapshot: canSaveSnapshot ? () => {} : undefined
   } }).body;
 });
 
@@ -36,6 +37,17 @@ test('failed entries allow Open without a row snapshot, standalone and in transa
 test('Open is available for successful snapshots and SQL-only executions', () => {
   for (const hasResult of [true, false]) {
     assert.match(renderCard({ isError: false, hasResult }), /<button(?![^>]*disabled)[^>]*aria-label="Open"/);
+  }
+});
+
+test('only skipped snapshots with a live result offer Save anyway', () => {
+  const skipped = { isError: false, hasResult: false, skippedSnapshotLimitKib: 256 };
+  for (const grouped of [false, true]) {
+    assert.match(renderCard(skipped, grouped, true), /Result exceeds 256 KiB[\s\S]*Save anyway/);
+    assert.match(renderCard(skipped, grouped), /Result exceeds 256 KiB/);
+    assert.doesNotMatch(renderCard(skipped, grouped), /Save anyway/);
+    assert.doesNotMatch(renderCard({ ...skipped, hasResult: true }, grouped, true), /Save anyway/);
+    assert.doesNotMatch(renderCard({ isError: false, hasResult: false }, grouped, true), /Save anyway/);
   }
 });
 

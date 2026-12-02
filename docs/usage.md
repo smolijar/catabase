@@ -62,6 +62,8 @@ Expand a table in **Schema** to see its column badges. **PK** and **FK** mark pr
 
 Open **Foreign keys** for referenced tables and column pairs, including composite keys. **Constraints** shows check and unique definitions. Expand an entry under **Indexes** to read its PostgreSQL definition. Schema search also matches constraint and index names.
 
+When disconnected, **Schema** can show the last saved schema for the focused tab's connection, or the last used connection if the tab has none. The preview shows when the schema was cached. A successful schema load saves the preview locally for future sessions.
+
 Completion uses reflected table names, columns, keys and relationships:
 
 - `FROM` and `JOIN` search the full reflected schema.
@@ -90,6 +92,8 @@ Cancel sends PostgreSQL's cancellation signal. An unresponsive connection is clo
 ## Results and cell editing
 
 Results show their connection, execution time and executed SQL. The grid supports column resizing, cell/range selection, copying and sorting of loaded rows. Scrolling to the end requests the next batch when auto-limited results have more rows. Paging re-runs the original query in a read-only transaction and remains tied to its original connection and SQL.
+
+**Settings → Result limits** lets you turn auto-limit off or set the number of rows per batch. The default is 200 rows for eligible single-statement queries without a row limit.
 
 Column headers show compact type information and primary/foreign-key indicators, with details in tooltips. The cell inspector distinguishes SQL NULL, empty text, JSON, arrays and scalar values. PostgreSQL array values use array literals so dimensions, lower bounds and NULL elements can be preserved.
 
@@ -145,7 +149,7 @@ Use the copy menu in History or expand **Executed SQL** under a result to copy a
 
 New entries show the SQL sent to PostgreSQL, including any automatic `LIMIT` and `OFFSET` clauses. Earlier entries keep the SQL recorded at the time.
 
-Result snapshots are capped at 256 KiB. Larger entries retain their SQL, duration and row count but have no saved result snapshot. Exact repeated SQL and identical response snapshots share storage while each execution remains visible with its own timestamp and timing information.
+Result snapshots have a default cap of 256 KiB per result. Change the cap under **Settings → Result limits**, or use 0 to save execution details only. Results above the cap keep their SQL, duration and row count. While an oversized result is open, **Save anyway** saves that snapshot to its existing History entry. Exact repeated SQL and identical response snapshots share storage while each execution remains visible with its own timestamp and timing information.
 
 History's storage control reports table/index disk usage, unique SQL/snapshot sizes and avoided duplicate bytes. Per-entry sizes describe referenced content, which may be shared with other entries. Deleting history can free reusable SQLite pages without shrinking the database file.
 
@@ -188,14 +192,4 @@ Click **Update available** beside the logo to open App updates.
 **Update & restart** downloads and verifies the signed package, installs it, then reopens Catabase. It first saves SQL tabs and editor positions. Finish running operations, commit or roll back transactions, close connection dialogs, and finish cell editing in every tab before updating. Apply or discard any staged edits first. Live result grids are cleared by the restart; saved history remains available. A save or download failure keeps the current workspace open.
 
 Source builds and releases without an updater signing key show why in-app updates are unavailable, with a button to open GitHub Releases. Update signatures and Apple Developer ID/notarization are separate; see [distribution](distribution.md) for setup and the signing status of current releases.
-
-## Optional Supermaven suggestions
-
-Supermaven is off by default. Local schema completion works independently. Enabling Supermaven in Settings downloads and launches its official agent using the [Neovim plugin's protocol](https://github.com/supermaven-inc/supermaven-nvim). Suggestions depend on a working provider connection and account; enabling the integration does not guarantee service availability.
-
-The integration supplies the active editable SQL draft, including comments and literals, its cursor position and a bounded reference of the active connection's reflected schema. It does not add connection credentials, result rows or unopened tabs. Schema context is limited to 96 KiB, prioritizing referenced/prefix-matched tables; drafts above 1 MiB are not submitted. The reference never changes the real SQL draft.
-
-Ghost-text suggestions use Tab to accept, Escape to dismiss and Option/Alt+`\` to request explicitly. Requests are debounced and cancelled when their context changes. Local grounding rejects provably unknown table/column references, but is not a full SQL validator. Table/column completions stop at the identifier rather than appending filters or IDs.
-
-Settings distinguishes agent startup problems from service disconnections. Retry restarts the agent. After a disconnect, editing or explicitly requesting a suggestion lets the agent reconnect; there is no continuous background retry. Disabling Supermaven stops the agent and cancels pending suggestions.
 

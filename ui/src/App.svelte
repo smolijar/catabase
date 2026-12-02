@@ -22,6 +22,7 @@
   import ActivityPanel from './components/ActivityPanel.svelte';
   import SchemaObject from './components/SchemaObject.svelte';
   import AppUpdates from './components/AppUpdates.svelte';
+  import ResultLimitSettings from './components/ResultLimitSettings.svelte';
   import TransactionActivity from './components/TransactionActivity.svelte';
   import DiagnosticDialog from './components/DiagnosticDialog.svelte';
   import ResumeConnectionDialog from './components/ResumeConnectionDialog.svelte';
@@ -58,7 +59,6 @@
   import type { UpdateProgress } from './lib/appUpdates';
   import { formatRunningDuration } from './lib/status';
   import { literalTextAttributes } from './lib/textInput';
-  import { canRequestSupermaven } from './lib/supermavenInline';
   import { createHistorySearch, groupHistory, transactionLabel } from './lib/history';
   import type { HistorySearchState } from './lib/history';
   import { editorSearchShortcut, runInNewTabModifier, tabCloseShortcut, tabNavigationShortcut, workspaceSearchShortcut } from './lib/editorSearch';
@@ -76,9 +76,8 @@
   import { assessRowEditing, buildRowUpdates, stageCellEdits } from './lib/rowEditing';
   import type { EditTarget } from './lib/rowEditing';
   import { archiveTab, canUseResult, createDraftWriter, createHistoryTab, createHistoryTransactionTab, createQueryTab, createResultTab, discardResultEdits, duplicateQueryTab, placeResults, reopenArchivedTab, restoreWorkspace, serializeWorkspace } from './lib/workspace';
-  import type { ArchivedTab, CellEdit, ResultContext, ResultSession, ResultTab, WorkspaceTab } from './lib/workspace';
+  import type { ArchivedTab, CellEdit, HistorySnapshotCandidate, ResultContext, ResultSession, ResultTab, WorkspaceTab } from './lib/workspace';
   import type {
-    SupermavenStatus,
     AppError,
     BatchStatement,
     CommitMode,
@@ -92,16 +91,19 @@
     HistoryTransaction,
     ForeignKeyLookup,
     QueryResult,
+    ResultLimits,
     RowUpdate,
     SchemaItem,
+    SchemaSnapshot,
     Settings,
+    SkippedHistorySnapshot,
     StatementRange,
     TxCompletion,
     TxStatus
   } from './lib/types';
 
   const DEFAULT_SQL = `-- Welcome to Catabase\n-- Add a PostgreSQL connection, then run SQL with Cmd/Ctrl+Enter.\nselect now() as connected_at;`;
-  const PAGE_SIZE = 200;
+  const DEFAULT_RESULT_LIMITS: ResultLimits = { autoLimitEnabled: true, autoLimitRows: 200, historySnapshotKib: 256 };
   const VIM_MODE_STORAGE_KEY = 'catabase.vimMode';
   const COPY_FORMAT_KEY = 'catabase.resultCopyFormat';
   const primaryRunModifier = /Mac/i.test(navigator.platform) ? 'metaKey' : 'ctrlKey';
@@ -205,9 +207,8 @@
   let statusFlash = 'Ready';
   let statusTiming: QueryTimingDetails | null = null;
   let timingDetails: QueryTimingDetails | null = null;
-  let toastMessage = '';
+  let toast: { message: string; tone: 'success' | 'error' | 'warning'; snapshotIds: number[] } | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
-  let toastError = false;
   let mounted = false;
   let diagnosticReport: DiagnosticReport | null = null;
   let diagnosticsOpen = false;
@@ -238,21 +239,23 @@
     Date.now,
     id => { if (connectedIds.has(id) && !failedConnectionIds.includes(id)) failedConnectionIds = [...failedConnectionIds, id]; }
   );
-  let settings: Settings = { poolSize: 5, supermavenEnabled: false, commitMode: 'smart' };
+  let settings: Settings = { poolSize: 5, commitMode: 'smart', resultLimits: DEFAULT_RESULT_LIMITS };
   let poolStats: ConnectionStats | null = null;
   let poolStatsConnectionId: string | null = null;
   let poolStatsRequest = 0;
   let poolSizeInput = 5;
-  let supermaven: SupermavenStatus = { enabled: false, state: 'off', message: 'Supermaven is disabled.' };
-  let supermavenBusy = false;
   let schemaItems: SchemaItem[] = [];
   let schemaSearch = '';
   let schemaGroups: SchemaGroup[] = [];
   let schemaLoading = false;
   let schemaError = '';
+  let cachedSchema: SchemaSnapshot | null = null;
+  let cachedSchemaLoading = false;
+  let cachedSchemaError = '';
   let history: HistoryEntry[] = [];
   let historyStats: HistoryStats = { total: 0, errors: 0, lastExecutedAt: null };
   let historySearch = '';
+  let savingHistorySnapshots = new Set<number>();
   let historyTotal = 0;
   let historyLoading = false;
   let historyRevision = 0;
@@ -275,6 +278,7 @@
   let discardRunConfirmation: { changeCount: number; connectionName?: string; globalSelection?: boolean; resolve: (confirmed: boolean) => void } | null = null;
   let schemaRequest = 0;
   let schemaRetryRequest = 0;
+  let cachedSchemaRequest = 0;
 
   let showConnectionModal = false;
   let connectionForm: ConnectionInput = emptyConnection();
@@ -372,6 +376,9 @@
   $: transactionDuration = formatRunningDuration(txStatus.startedAt, nowMs, 'adaptive');
   $: currentPoolStats = poolStatsConnectionId === activeConnection?.id ? poolStats : null;
   $: editorTab = tabs.find(tab => tab.id === activeTab);
+  $: historySnapshotsToSave = new Map<number, HistorySnapshotCandidate>(tabs.flatMap(tab =>
+    tab.results.flatMap(item => (item.historySnapshotCandidates ?? []).map(candidate => [candidate.entryId, candidate] as const))
+  ));
   $: resultTabs = editorTab?.results ?? [];
   $: selectedResult = resultTabs.find(item => item.id === editorTab?.activeResultId);
   $: resultOperation = activeOperation?.resultId === (selectedResult?.id ?? null) ? activeOperation : null;
@@ -406,9 +413,15 @@
   $: loadMoreBlockedReason = result?.autoLimited && result.hasMore && resultUsable
     ? txStatus.active ? 'Commit or roll back to load more' : pendingChanges.length ? 'Apply or discard edits to load more' : ''
     : '';
-  $: schemaGroups = groupSchemaItems(schemaItems, schemaSearch);
+  $: offlineSchemaConnection = !liveConnectionId && sidebarOpen && sidebar === 'schema'
+    ? resumeConnection(connections, tabConnectionId, connectionScope === 'global' ? globalConnectionId ?? lastConnectionId : lastConnectionId, focusedConnectionLocked)
+    : null;
+  $: sidebarSchemaItems = liveConnectionId ? schemaItems : cachedSchema?.tree.schemas ?? [];
+  $: schemaObjectCount = `${sidebarSchemaItems.length} ${sidebarSchemaItems.length === 1 ? 'object' : 'objects'}`;
+  $: schemaGroups = groupSchemaItems(sidebarSchemaItems, schemaSearch);
   $: if (workspaceLoaded) scheduleDraftSave(sql, activeTab, tabConnectionId, tabs, archivedTabs);
   $: if (workspaceLoaded) void refreshSchemaForConnection(liveConnectionId);
+  $: if (workspaceLoaded) void loadCachedSchema(offlineSchemaConnection);
   $: if (workspaceLoaded) void loadConnectionStats(activeConnection?.id ?? null);
   onMount(() => {
     mounted = true;
@@ -464,7 +477,6 @@
         void loadConnectionStats();
       }
     }, 100);
-    const aiInterval = window.setInterval(() => { if (!closingWorkspace) void checkSupermaven(); }, 2000);
     const healthcheck = createConnectionHealthcheck(() => ({
       connectionId: activeConnection?.id ?? null,
       state: activeConnection ? connectionTests[activeConnection.id] ?? null : null,
@@ -531,7 +543,6 @@
       window.removeEventListener('beforeunload', flushDraftOnUnload);
       window.clearInterval(statsInterval);
       window.clearInterval(runningInterval);
-      window.clearInterval(aiInterval);
       window.clearInterval(healthInterval);
       if (toastTimer) window.clearTimeout(toastTimer);
       if (diagnosticsRetryTimer) window.clearTimeout(diagnosticsRetryTimer);
@@ -548,7 +559,6 @@
       loadSettings(),
       loadConnections(),
       refreshHistory(),
-      checkSupermaven(),
       refreshTxStatus(),
       updateChecker.initialize()
     ]);
@@ -1231,7 +1241,8 @@
 
   async function loadSettings() {
     try {
-      settings = await api.getSettings();
+      const saved = await api.getSettings();
+      settings = { ...saved, resultLimits: saved.resultLimits ?? DEFAULT_RESULT_LIMITS };
       poolSizeInput = settings.poolSize;
     } catch (error) {
       flash(`Settings unavailable: ${errorMessage(error)}`);
@@ -1401,17 +1412,18 @@
     const restoreFocus = tabId === activeTab && hasResultsFocus(document.activeElement);
     patchTab(tabId, placeResults(tab, incoming, append, pendingId));
     if (restoreFocus) focusActiveResult(tabId);
+    showHistorySnapshotWarning(incoming.flatMap(item => item.historySnapshotCandidates ?? []));
   }
 
   function batchResultTabs(context: ResultContext, statements: BatchStatement[], error: AppError | null, feedback?: QueryResult['commitFeedback']) {
-    return statements.flatMap(({ statement, result, durationMs, historyEntryId }) => {
+    return statements.flatMap(({ statement, result, durationMs, historyEntryId, skippedHistorySnapshot }) => {
       if (!result && !error) return [];
       const statementContext = {
         ...context, durationMs,
         execution: { sql: statement.text, start: context.execution.start + statement.start, end: context.execution.start + statement.end },
         historyEntryIds: historyEntryId == null ? undefined : [historyEntryId]
       };
-      return [createResultTab(crypto.randomUUID(), statementContext, result && feedback ? { ...result, commitFeedback: feedback } : result, result ? null : error)];
+      return [createResultTab(crypto.randomUUID(), statementContext, result && feedback ? { ...result, commitFeedback: feedback } : result, result ? null : error, skippedHistorySnapshot)];
     });
   }
 
@@ -1605,11 +1617,11 @@
       void loadConnectionStats();
       const invokeStart = performance.now();
       rememberConnection(op.connectionId);
-      const { statements, ...next } = await connectionTester.query(op.connectionId, () => api.executeQuery(target.sql, op.token, 0, PAGE_SIZE, op.connectionId, false, true));
+      const { statements, skippedHistorySnapshot, ...next } = await connectionTester.query(op.connectionId, () => api.executeQuery(target.sql, op.token, 0, undefined, op.connectionId, false, true));
       const invokeEnd = performance.now();
       if (!isCurrentOperation(op)) return;
       const incoming = statements?.length ? batchResultTabs(context, statements, null, next.commitFeedback)
-        : [createResultTab(crypto.randomUUID(), { ...context, historyEntryIds: next.historyEntryIds }, next)];
+        : [createResultTab(crypto.randomUUID(), { ...context, historyEntryIds: next.historyEntryIds }, next, null, skippedHistorySnapshot)];
       showQueryResults(tabId, incoming, append, pendingId);
       await tick();
       const uiEnd = performance.now();
@@ -1673,7 +1685,7 @@
     setStatus('');
     try {
       const invokeStart = performance.now();
-      const next = await connectionTester.query(op.connectionId, () => api.executeQuery(session.execution.sql, op.token, session.data.rows.length, PAGE_SIZE, session.connectionId!, true));
+      const { skippedHistorySnapshot, ...next } = await connectionTester.query(op.connectionId, () => api.executeQuery(session.execution.sql, op.token, session.data.rows.length, settings.resultLimits.autoLimitRows, session.connectionId!, true));
       const invokeEnd = performance.now();
       if (!isCurrentOperation(op)) return;
       const merged = {
@@ -1681,7 +1693,14 @@
         rows: [...session.data.rows, ...next.rows],
         rowCount: session.data.rows.length + next.rows.length
       };
-      if (op.resultId) patchResult(op.tabId, op.resultId, { data: merged, originalRows: merged.rows, editMode: false });
+      const item = tabs.find(tab => tab.id === op.tabId)?.results.find(result => result.id === op.resultId);
+      if (item) {
+        const historySnapshotCandidates = skippedHistorySnapshot
+          ? [...(item.historySnapshotCandidates ?? []), { ...skippedHistorySnapshot, result: next }]
+          : item.historySnapshotCandidates;
+        patchResult(op.tabId, item.id, { data: merged, originalRows: merged.rows, editMode: false, historySnapshotCandidates });
+        if (skippedHistorySnapshot) showHistorySnapshotWarning([skippedHistorySnapshot]);
+      }
       await tick();
       const uiEnd = performance.now();
       if (!isCurrentOperation(op)) return;
@@ -1812,6 +1831,7 @@
       applyConnectionSelection(saved.id, targets.map(tab => tab.id));
       rememberConnection(saved.id);
       connectedIds = new Set([...connectedIds, saved.id]);
+      if (saved.id === liveConnectionId) void refreshSchemaForConnection(saved.id);
       showConnectionModal = false;
       flash(`${saved.name} saved and ready.`);
       void refreshTxStatus();
@@ -1960,34 +1980,18 @@
     }
   }
 
-  async function setSupermaven(enabled: boolean) {
-    if (supermavenBusy) return;
-    supermavenBusy = true;
+  async function saveResultLimits(limits: ResultLimits) {
+    if (!workspaceLoaded || closingWorkspace || operation || queryPreparing || connectionMutation) return;
+    connectionMutation = 'Saving result limits…';
     try {
-      supermaven = await api.setSupermavenEnabled(enabled);
-      settings = { ...settings, supermavenEnabled: enabled };
+      const saved = await api.setResultLimits(limits);
+      settings = { ...settings, resultLimits: saved };
+      flash('Result limits saved.');
     } catch (error) {
-      flash(errorMessage(error), true);
-      await checkSupermaven();
+      flash(`Could not save result limits. ${errorMessage(error)}`, true);
     } finally {
-      supermavenBusy = false;
+      connectionMutation = null;
     }
-  }
-
-  async function checkSupermaven() {
-    try {
-      supermaven = await api.supermavenStatus();
-    } catch {
-      supermaven = { enabled: false, state: 'error', message: 'Supermaven status is unavailable.' };
-    }
-  }
-
-  async function supermavenAccount(action: 'activate' | 'free') {
-    try {
-      if (action === 'activate') await api.supermavenOpenActivation();
-      else await api.supermavenUseFree();
-      await checkSupermaven();
-    } catch (error) { flash(errorMessage(error), true); }
   }
 
   async function loadConnectionStats(connectionId: string | null = tabConnectionId) {
@@ -2068,6 +2072,22 @@
     await refreshSchema();
   }
 
+  async function loadCachedSchema(connection: ConnectionRecord | null) {
+    const request = ++cachedSchemaRequest;
+    cachedSchema = null;
+    cachedSchemaError = '';
+    cachedSchemaLoading = Boolean(connection);
+    if (!connection) return;
+    try {
+      const snapshot = await api.loadSchemaSnapshot(connection.id);
+      if (request === cachedSchemaRequest) cachedSchema = snapshot;
+    } catch (error) {
+      if (request === cachedSchemaRequest) cachedSchemaError = errorMessage(error);
+    } finally {
+      if (request === cachedSchemaRequest) cachedSchemaLoading = false;
+    }
+  }
+
   function retryMissingSchema(connectionId: string) {
     if (!workspaceLoaded || closingWorkspace || connectionMutation || operation || txStatus.active || connectionId !== tabConnectionId) return;
     // If reflection started before the connection check passed, let it finish first.
@@ -2099,7 +2119,7 @@
   }
 
   async function openDdl(item: SchemaItem) {
-    const connectionId = tabConnectionId;
+    const connectionId = activeConnection?.id;
     if (!connectionId) return;
     try {
       const ddl = await api.getDdl(item.schema, item.name, connectionId);
@@ -2257,14 +2277,58 @@
     }
   }
 
+  function forgetHistorySnapshot(entryId?: number, saved = false) {
+    tabs = tabs.map(tab => ({
+      ...tab,
+      results: tab.results.map((item): ResultTab => {
+        if (saved && entryId !== undefined && item.context.snapshot && !item.data
+          && item.context.historyEntryIds?.includes(entryId)) {
+          return { ...item, savedSnapshot: { entryId, state: 'unloaded' } };
+        }
+        const candidates = item.historySnapshotCandidates;
+        if (!candidates?.length) return item;
+        const remaining = entryId === undefined ? [] : candidates.filter(candidate => candidate.entryId !== entryId);
+        return remaining.length === candidates.length ? item : { ...item, historySnapshotCandidates: remaining };
+      })
+    }));
+  }
+
+  async function saveHistorySnapshot(id: number) {
+    const candidate = historySnapshotsToSave.get(id);
+    if (!candidate || closingWorkspace || savingHistorySnapshots.has(id)) return;
+    savingHistorySnapshots = new Set(savingHistorySnapshots).add(id);
+    try {
+      const entry = await api.historySaveResult(id, candidate.result);
+      forgetHistorySnapshot(id, true);
+      history = history.map(item => item.id === id ? entry : item);
+      historyRevision++;
+      if (historyLoading) void refreshHistory();
+      flash('Result snapshot saved to History.');
+    } catch (error) {
+      flash(`Could not save result snapshot. ${errorMessage(error)}`, true);
+    } finally {
+      savingHistorySnapshots = new Set([...savingHistorySnapshots].filter(entryId => entryId !== id));
+    }
+  }
+
   async function deleteHistory(id: number) {
-    await api.historyDelete(id).catch((error) => flash(errorMessage(error)));
+    try {
+      await api.historyDelete(id);
+      forgetHistorySnapshot(id);
+    } catch (error) {
+      flash(errorMessage(error));
+    }
     await refreshHistory();
   }
 
   async function purgeHistory() {
     if (!confirm('Purge all query history?')) return;
-    await api.historyPurge().catch((error) => flash(errorMessage(error)));
+    try {
+      await api.historyPurge();
+      forgetHistorySnapshot();
+    } catch (error) {
+      flash(errorMessage(error));
+    }
     await refreshHistory();
   }
 
@@ -2534,13 +2598,28 @@
 
   function flash(message: string, isError = false) {
     setStatus(message);
-    toastError = isError;
-    toastMessage = message;
+    showToast(message, isError ? 'error' : 'success');
+  }
+
+  function showToast(message: string, tone: NonNullable<typeof toast>['tone'], snapshotIds: number[] = []) {
+    dismissToast();
+    toast = { message, tone, snapshotIds };
+    toastTimer = setTimeout(dismissToast, snapshotIds.length ? 8000 : 3600);
+  }
+
+  function dismissToast() {
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-      toastMessage = '';
-      toastTimer = null;
-    }, 3600);
+    toastTimer = null;
+    toast = null;
+  }
+
+  function showHistorySnapshotWarning(skipped: SkippedHistorySnapshot[]) {
+    const first = skipped[0];
+    if (!first) return;
+    const size = skipped.every(snapshot => snapshot.limitKib === first.limitKib) ? `${first.limitKib.toLocaleString()} KiB ` : '';
+    const subject = skipped.length === 1 ? 'This result exceeds' : `${skipped.length} results exceed`;
+    showToast(`${subject} the ${size}History snapshot limit. SQL and execution details were saved.`,
+      'warning', skipped.map(snapshot => snapshot.entryId));
   }
 
   function cloneRows(rows: Record<string, unknown>[]): Record<string, unknown>[] {
@@ -2759,9 +2838,16 @@
           <div class="panel-head">
             <div>
               <h2>Schema</h2>
-              <p>{schemaItems.length} objects</p>
+              {#if liveConnectionId}
+                <p>{schemaObjectCount}</p>
+              {:else if offlineSchemaConnection}
+                <p>{offlineSchemaConnection.name} ({offlineSchemaConnection.username}) · Disconnected</p>
+                {#if cachedSchema}
+                  <p>{schemaObjectCount} · Cached <time datetime={cachedSchema.cachedAt}>{formatHistoryTime(cachedSchema.cachedAt)}</time></p>
+                {/if}
+              {/if}
             </div>
-            <button class="icon-button" aria-label="Refresh schema" title="Refresh schema" on:click={() => refreshSchema()} disabled={schemaLoading}>
+            <button class="icon-button" aria-label="Refresh schema" title={liveConnectionId ? 'Refresh schema' : 'Connect to refresh schema'} on:click={() => refreshSchema()} disabled={!liveConnectionId || schemaLoading}>
               <Icon name="refresh" size={16} />
             </button>
           </div>
@@ -2770,16 +2856,24 @@
             <input {...literalTextAttributes} placeholder="Search schema…" bind:value={schemaSearch} />
             {#if schemaSearch}<button aria-label="Clear schema search" on:click={() => (schemaSearch = '')}><Icon name="close" size={13} /></button>{/if}
           </label>
-          {#if schemaLoading}<p class="empty">Loading schema...</p>{/if}
-          {#if schemaError}<p class="error-text">{schemaError}</p>{/if}
-          {#if !schemaLoading && schemaItems.length > 0 && schemaGroups.length === 0}
+          {#if schemaLoading || cachedSchemaLoading}
+            <p class="empty">Loading schema...</p>
+          {:else if schemaError || cachedSchemaError}
+            <p class="error-text">{schemaError || cachedSchemaError}</p>
+          {:else if workspaceLoaded && !liveConnectionId && !cachedSchema}
+            {#if offlineSchemaConnection}
+              <div class="empty-state compact"><strong>No cached schema</strong><p>Connect once to load the schema for this connection.</p></div>
+            {:else}
+              <div class="empty-state compact"><strong>No connection selected</strong><p>Choose a connection to browse its schema.</p></div>
+            {/if}
+          {:else if sidebarSchemaItems.length > 0 && schemaGroups.length === 0}
             <div class="empty-state compact"><strong>No schema matches</strong><p>Try another name or type.</p></div>
           {/if}
           {#each schemaGroups as group (group.name)}
             <section class="schema-group">
               <div class="schema-group-title"><span>{group.name}</span><small>{group.items.length}</small></div>
               {#each group.items as item (`${item.schema}.${item.name}`)}
-                <SchemaObject {item} onQuery={() => browseTable(item)} onOpenDdl={() => openDdl(item)} />
+                <SchemaObject {item} previewOnly={!liveConnectionId} onQuery={() => browseTable(item)} onOpenDdl={() => openDdl(item)} />
               {/each}
             </section>
           {/each}
@@ -2805,9 +2899,12 @@
           {/if}
           {#each groupHistory(history) as group (group.key)}
             {#if group.transaction}
-              <HistoryTransactionGroup transaction={group.transaction} revision={historyRevision} {connections} connectionId={group.entries[0].connectionId} matches={group.entries} searching={Boolean(historySearch.trim())} onCopy={copyHistorySql} onCopyLog={copyHistoryLog} onCopyTransaction={copyTransactionLog} onOpenTransaction={transaction => openHistoryTransaction(transaction.id, transactionLabel(transaction))} onOpen={openHistory} onDelete={deleteHistory} />
+              <HistoryTransactionGroup transaction={group.transaction} revision={historyRevision} {connections} connectionId={group.entries[0].connectionId} matches={group.entries} searching={Boolean(historySearch.trim())} onCopy={copyHistorySql} onCopyLog={copyHistoryLog} onCopyTransaction={copyTransactionLog} onOpenTransaction={transaction => openHistoryTransaction(transaction.id, transactionLabel(transaction))} onOpen={openHistory} onDelete={deleteHistory}
+                {historySnapshotsToSave} {savingHistorySnapshots} onSaveSnapshot={saveHistorySnapshot} />
             {:else}
-              <HistoryEntryCard entry={group.entries[0]} {connections} onCopy={copyHistorySql} onCopyLog={copyHistoryLog} onOpen={openHistory} onDelete={deleteHistory} />
+              {@const entry = group.entries[0]}
+              <HistoryEntryCard {entry} {connections} onCopy={copyHistorySql} onCopyLog={copyHistoryLog} onOpen={openHistory} onDelete={deleteHistory}
+                onSaveSnapshot={historySnapshotsToSave.has(entry.id) ? saveHistorySnapshot : undefined} savingSnapshot={savingHistorySnapshots.has(entry.id)} />
             {/if}
           {/each}
           {#if history.length < historyTotal}<button class="history-more" disabled={historyLoading} on:click={() => refreshHistory(true)}>{historyLoading ? 'Loading…' : `Load more (${history.length} of ${historyTotal})`}</button>{/if}
@@ -2841,6 +2938,7 @@
             <CommitModeSelect mode={settings.commitMode} disabled={!workspaceLoaded || running || Boolean(connectionMutation) || closingWorkspace} onChange={setCommitMode} />
             <p>Changing mode applies when the next transaction opens.</p>
           </section>
+          <ResultLimitSettings limits={settings.resultLimits} disabled={!workspaceLoaded || running || queryPreparing || Boolean(connectionMutation) || closingWorkspace} onSave={saveResultLimits} />
           <section class="settings-card">
             <div class="settings-card-head"><strong>Appearance</strong></div>
             <div class="theme-options" role="group" aria-label="Theme">
@@ -2860,20 +2958,6 @@
             </label>
             <p>Choose between 1 and 32 concurrent PostgreSQL connections.</p>
             <p>{currentPoolStats ? `${currentPoolStats.active} active · ${currentPoolStats.idle} idle` : 'Pool statistics will appear when this connection is in use.'}</p>
-          </section>
-          <section class="settings-card">
-            <div class="settings-card-head"><strong>Supermaven autocomplete</strong><span>{supermavenBusy ? 'starting…' : supermaven.state}</span></div>
-            <p>{supermaven.message}</p>
-            <p>Enabling sends the active SQL draft (including comments and literals) and reflected table, column and key definitions to Supermaven. Connection credentials, result rows and other tabs are not added. Built-in schema suggestions stay local.</p>
-            <div class="row-actions">
-              <button disabled={supermavenBusy} on:click={() => setSupermaven(!supermaven.enabled)}>{supermaven.enabled ? 'Disable Supermaven' : 'Enable Supermaven'}</button>
-              {#if supermaven.enabled && supermaven.state !== 'ready'}<button disabled={supermavenBusy} on:click={() => setSupermaven(true)}>Retry</button>{/if}
-              {#if supermaven.activationUrl}
-                <button on:click={() => supermavenAccount('activate')}>Sign in to Supermaven</button>
-                <button on:click={() => supermavenAccount('free')}>Use free tier</button>
-              {/if}
-            </div>
-            <p>Tab accepts a suggestion; Escape dismisses it. Option/Alt+\ requests one explicitly. Supermaven currently provides legacy access for existing customers.</p>
           </section>
         {/if}
       </aside>
@@ -2949,10 +3033,7 @@
             {themeKey}
             onPosition={(line, column) => { cursorLine = line; cursorColumn = column; }}
             viewState={editorViewState}
-            supermavenEnabled={canRequestSupermaven(supermaven) && tabKind === 'query'}
             {schemaItems}
-            supermavenComplete={api.supermavenComplete}
-            supermavenCancel={api.supermavenCancel}
           />
         {/key}
         {/if}
@@ -3148,11 +3229,18 @@
     onStart={startResultExport} onCancel={cancelResultExport} onClose={() => (exportSource = null)} />
 {/if}
 
-{#if toastMessage}
-  <div class="toast" class:error-toast={toastError} role="status">
-    <span class="toast-icon"><Icon name={toastError ? 'close' : 'check'} size={15} /></span>
-    <span>{toastMessage}</span>
-    <button aria-label="Dismiss message" on:click={() => (toastMessage = '')}><Icon name="close" size={14} /></button>
+{#if toast}
+  {@const snapshotIds = toast.snapshotIds.filter(id => historySnapshotsToSave.has(id))}
+  <div class="toast" class:error-toast={toast.tone === 'error'} class:warning-toast={toast.tone === 'warning'} role="status">
+    <span class="toast-icon"><Icon name={toast.tone === 'warning' ? 'database' : toast.tone === 'error' ? 'close' : 'check'} size={15} /></span>
+    <span>{toast.message}</span>
+    {#if snapshotIds.length === 1}
+      {@const id = snapshotIds[0]}
+      <button class="toast-action" disabled={savingHistorySnapshots.has(id) || closingWorkspace} on:click={() => saveHistorySnapshot(id)}>{savingHistorySnapshots.has(id) ? 'Saving…' : 'Save anyway'}</button>
+    {:else if snapshotIds.length > 1}
+      <button class="toast-action" on:click={() => { sidebar = 'history'; sidebarOpen = true; dismissToast(); }}>View History</button>
+    {/if}
+    <button class="toast-dismiss" aria-label="Dismiss message" on:click={dismissToast}><Icon name="close" size={14} /></button>
   </div>
 {/if}
 

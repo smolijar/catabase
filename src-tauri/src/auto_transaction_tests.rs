@@ -87,7 +87,7 @@ fn query_run<'a>(
         sql,
         query_token: "auto-transaction-test",
         offset: 0,
-        page_size: 200,
+        page_size: Some(200),
         read_only_replay: false,
     }
 }

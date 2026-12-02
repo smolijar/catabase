@@ -21,17 +21,28 @@
       {id:'prod-tab',title:'Production review',sql:"select id, name from public.projects",connectionId:'prod'},
       {id:'blank-tab',title:'Scratch query',sql:'select 1',connectionId:null}
     ],archivedTabs:[]});
+    const schemaSnapshots = JSON.parse(sessionStorage.getItem('scope-fixture-schema-snapshots') ?? '{}');
+    const oversizedHistory = new URLSearchParams(location.search).has('oversized-history');
+    let history = [];
+    const savedResults = new Map();
+    let nextHistoryId = 1;
+    let resultLimits = JSON.parse(sessionStorage.getItem('scope-fixture-result-limits') ?? 'null')
+      ?? { autoLimitEnabled: true, autoLimitRows: 200, historySnapshotKib: 256 };
     const requests = [];
     let callback = 0;
     window.__TAURI_INTERNALS__ = { transformCallback: () => ++callback, invoke: async (command, args = {}) => {
-      if (['activate_connection', 'execute_query', 'test_connection', 'disconnect_connection'].includes(command)) {
+      if (['activate_connection', 'execute_query', 'test_connection', 'disconnect_connection', 'introspect_schema', 'load_schema_snapshot', 'history_save_result', 'history_get_result'].includes(command)) {
         requests.push({ command, id: args.id ?? args.connectionId ?? args.input?.id });
         document.getElementById('fixture-probe').textContent = JSON.stringify(requests);
       }
       switch (command) {
         case 'plugin:event|listen': return 0;
         case 'plugin:event|unlisten': return;
-        case 'get_settings': return {poolSize:1,supermavenEnabled:false,commitMode:'smart'};
+        case 'get_settings': return {poolSize:1,commitMode:'smart',resultLimits};
+        case 'set_result_limits':
+          resultLimits = args.limits;
+          sessionStorage.setItem('scope-fixture-result-limits', JSON.stringify(resultLimits));
+          return resultLimits;
         case 'list_connections': return connections.map(connection => ({...connection}));
         case 'activate_connection': {
           const selected = connections.find(connection => connection.id === args.id);
@@ -42,21 +53,50 @@
         case 'disconnect_connection': connections.find(connection => connection.id === args.id).isActive = false; return;
         case 'test_connection': return;
         case 'connection_stats': return {active:0,idle:1,poolSize:1};
-        case 'introspect_schema': return {schemas:[]};
+        case 'introspect_schema': {
+          const tree = { schemas: [{
+            schema: 'public', name: args.connectionId === 'dev' ? 'projects' : 'production_projects', kind: 'table',
+            columns: [{name: 'id', typeName: 'integer', nullable: false, primaryKey: true, generated: false}]
+          }]};
+          schemaSnapshots[args.connectionId] = { tree, cachedAt: new Date().toISOString() };
+          sessionStorage.setItem('scope-fixture-schema-snapshots', JSON.stringify(schemaSnapshots));
+          return tree;
+        }
+        case 'load_schema_snapshot': return schemaSnapshots[args.connectionId] ?? null;
         case 'load_draft': return sessionStorage.getItem('scope-fixture-draft') ?? draft;
         case 'save_draft': sessionStorage.setItem('scope-fixture-draft', args.content); return;
-        case 'history_page': return {entries:[],total:0};
-        case 'history_stats': return {total:0,errors:0};
+        case 'history_page': return {entries: history, total: history.length};
+        case 'history_stats': return {total: history.length, errors:0};
+        case 'history_get_result': return { result: savedResults.get(args.id) ?? null };
+        case 'history_save_result': {
+          const entry = history.find(item => item.id === args.id);
+          if (!entry || args.result.rows[0].name !== 'x'.repeat(280_000)) throw new Error('Unexpected snapshot');
+          savedResults.set(entry.id, args.result);
+          const saved = { ...entry, hasResult: true, skippedSnapshotLimitKib: undefined, resultSize: 280_000 };
+          history = history.map(item => item.id === saved.id ? saved : item);
+          return saved;
+        }
         case 'tx_status': return {active:false,startedAt:null};
-        case 'supermaven_status': return {enabled:false,state:'off',message:'Disabled in fixture'};
         case 'updater_status': return {currentVersion:'0.1.5',enabled:true};
         case 'check_for_update': return {currentVersion:'0.1.5',update:null};
         case 'diagnostics_report': return null;
         case 'split_sql': return [{start:0,end:args.sql.length,text:args.sql}];
-        case 'execute_query': return {columns:[
+        case 'execute_query': {
+          const result = {columns:[
           {name:'id',sourceName:'id',typeOid:23,typeName:'int4',tableSchema:'public',tableName:'projects',tableOid:1,columnId:1,primaryKey:true,generated:false,nullable:false},
           {name:'name',sourceName:'name',typeOid:25,typeName:'text',tableSchema:'public',tableName:'projects',tableOid:1,columnId:2,primaryKey:false,generated:false,nullable:false}
-        ],rowKeys:[{schema:'public',table:'projects',columns:['id'],primaryKey:true}],rows:[{id:1,name:'Example project'}],rowCount:1,durationMs:1,autoLimited:false,hasMore:false};
+          ],rowKeys:[{schema:'public',table:'projects',columns:['id'],primaryKey:true}],rows:[{id:1,name:'Example project'}],rowCount:1,durationMs:1,autoLimited:false,hasMore:false};
+          if (!oversizedHistory) return result;
+          const id = nextHistoryId++;
+          const limitKib = 256;
+          result.rows[0].name = 'x'.repeat(280_000);
+          history = [{
+            id, connectionId: args.connectionId, query: args.sql, rowCount: 1, durationMs: 1, isError: false,
+            hasResult: false, skippedSnapshotLimitKib: limitKib, executedAt: timestamp, queryHash: `query-${id}`,
+            querySize: args.sql.length, executionSize: 200, queryReferences: 1, resultReferences: 0
+          }, ...history];
+          return { ...result, historyEntryIds: [id], skippedHistorySnapshot: { entryId: id, limitKib } };
+        }
         default: throw new Error(`Unexpected fixture command: ${command}`);
       }
     }};

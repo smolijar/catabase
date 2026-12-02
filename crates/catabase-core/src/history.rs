@@ -17,6 +17,15 @@ pub struct BatchStatement {
     pub result: Option<QueryResult>,
     pub duration_ms: u128,
     pub history_entry_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_history_snapshot: Option<SkippedHistorySnapshot>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedHistorySnapshot {
+    pub entry_id: i64,
+    pub limit_kib: u32,
 }
 
 pub trait StatementObserver: Send + Sync {
@@ -46,6 +55,7 @@ struct RecordingState {
     pending: Option<PendingStatement>,
     recorded: usize,
     saved_ids: Vec<i64>,
+    last_skipped_snapshot: Option<SkippedHistorySnapshot>,
     batch: Option<Vec<BatchStatement>>,
     save_time: Duration,
 }
@@ -104,6 +114,10 @@ impl<'a> StatementHistory<'a> {
         std::mem::take(&mut self.state.lock().unwrap().saved_ids)
     }
 
+    pub fn last_skipped_snapshot(&self) -> Option<SkippedHistorySnapshot> {
+        self.state.lock().unwrap().last_skipped_snapshot
+    }
+
     /// A bounded cancellation can drop the execution future before its normal
     /// completion hook. Save the in-flight statement, but never invent entries
     /// for the remaining, unexecuted statements in a batch.
@@ -131,7 +145,7 @@ impl<'a> StatementHistory<'a> {
         sql: &str,
         result: Result<&QueryResult, &CoreError>,
         duration_ms: u128,
-    ) -> Option<i64> {
+    ) -> Option<(i64, Option<SkippedHistorySnapshot>)> {
         let started_at = self
             .state
             .lock()
@@ -148,46 +162,58 @@ impl<'a> StatementHistory<'a> {
         result: Result<&QueryResult, &CoreError>,
         duration_ms: u128,
         started_at: Option<DateTime<Utc>>,
-    ) -> Option<i64> {
+    ) -> Option<(i64, Option<SkippedHistorySnapshot>)> {
         if let Some(observer) = self.observer {
             observer.finished(sql, result, duration_ms);
         }
         let start = Instant::now();
         let mut state = self.state.lock().unwrap();
         let saved = match result {
-            Ok(result) => self.storage.insert_transaction_query_history(
+            Ok(result) => self.storage.record_query_history(
                 Some(self.connection_id.to_owned()),
                 state.transaction_id.clone(),
                 started_at,
                 sql.to_owned(),
                 result,
             ),
-            Err(error) => self.storage.insert_history(NewHistoryEntry {
-                connection_id: Some(self.connection_id.to_owned()),
-                transaction_id: state.transaction_id.clone(),
-                started_at,
-                query: sql.to_owned(),
-                duration_ms,
-                row_count: None,
-                is_error: true,
-                error_message: Some(
-                    error
-                        .pg_info()
-                        .map(|info| info.message)
-                        .unwrap_or_else(|| error.to_string()),
-                ),
-                result_json: None,
-            }),
+            Err(error) => self
+                .storage
+                .insert_history(NewHistoryEntry {
+                    connection_id: Some(self.connection_id.to_owned()),
+                    transaction_id: state.transaction_id.clone(),
+                    started_at,
+                    query: sql.to_owned(),
+                    duration_ms,
+                    row_count: None,
+                    is_error: true,
+                    error_message: Some(
+                        error
+                            .pg_info()
+                            .map(|info| info.message)
+                            .unwrap_or_else(|| error.to_string()),
+                    ),
+                    result_json: None,
+                })
+                .map(|id| (id, None)),
         };
+        let recorded = saved.as_ref().ok().map(|&(id, limit)| {
+            (
+                id,
+                limit.map(|limit_kib| SkippedHistorySnapshot {
+                    entry_id: id,
+                    limit_kib,
+                }),
+            )
+        });
         state.recorded += 1;
-        if let Ok(id) = &saved {
-            state.saved_ids.push(*id);
+        state.last_skipped_snapshot = recorded.and_then(|(_, skipped)| skipped);
+        if let Some((id, _)) = recorded {
+            state.saved_ids.push(id);
         }
         state.save_time += start.elapsed();
         drop(state);
-        let id = saved.as_ref().ok().copied();
         (self.notify)(saved.map(|_| ()));
-        id
+        recorded
     }
 }
 
@@ -210,7 +236,9 @@ impl StatementObserver for StatementHistory<'_> {
 
     fn batch_result(&self, statement: &StatementRange, result: &mut QueryResult) {
         let duration_ms = result.duration_ms;
-        let history_entry_id = self.finish_statement(&statement.text, Ok(result), duration_ms);
+        let (history_entry_id, skipped_history_snapshot) = self
+            .finish_statement(&statement.text, Ok(result), duration_ms)
+            .map_or((None, None), |(id, skipped)| (Some(id), skipped));
         if let Some(batch) = self.state.lock().unwrap().batch.as_mut() {
             let summary = QueryResult::command(result.row_count, duration_ms);
             batch.push(BatchStatement {
@@ -218,18 +246,22 @@ impl StatementObserver for StatementHistory<'_> {
                 result: Some(std::mem::replace(result, summary)),
                 duration_ms,
                 history_entry_id,
+                skipped_history_snapshot,
             });
         }
     }
 
     fn batch_error(&self, statement: &StatementRange, error: &CoreError, duration_ms: u128) {
-        let history_entry_id = self.finish_statement(&statement.text, Err(error), duration_ms);
+        let history_entry_id = self
+            .finish_statement(&statement.text, Err(error), duration_ms)
+            .map(|(id, _)| id);
         if let Some(batch) = self.state.lock().unwrap().batch.as_mut() {
             batch.push(BatchStatement {
                 statement: statement.clone(),
                 result: None,
                 duration_ms,
                 history_entry_id,
+                skipped_history_snapshot: None,
             });
         }
     }
@@ -334,6 +366,41 @@ mod tests {
         assert!(result.rows.is_empty());
         let saved = storage.history_result(ids[1]).unwrap().unwrap();
         assert_eq!(saved["rows"][0], batch[0].result.as_ref().unwrap().rows[0]);
+    }
+
+    #[test]
+    fn oversized_batch_result_keeps_its_history_id_when_the_next_statement_fails() {
+        let storage = Storage::in_memory().unwrap();
+        storage
+            .set_result_limits(crate::ResultLimits {
+                history_snapshot_kib: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        let notify = |saved: Result<(), CoreError>| saved.unwrap();
+        let history = StatementHistory::new(&storage, "example", &notify).collect_batch_results();
+        let ranges = crate::split_statements("SELECT body; SELECT missing;");
+        let mut result = serde_json::from_value(serde_json::json!({
+            "columns": [{"name": "body", "typeOid": 25, "typeName": "text", "generated": false, "primaryKey": false}],
+            "rows": [{"body": "x".repeat(1500)}], "rowCount": 1,
+            "durationMs": 12, "autoLimited": false, "hasMore": false
+        })).unwrap();
+        history.started(&ranges[0].text);
+        history.batch_result(&ranges[0], &mut result);
+        let skipped = history.last_skipped_snapshot().unwrap();
+        history.started(&ranges[1].text);
+        history.batch_error(&ranges[1], &CoreError::message("Column missing"), 3);
+
+        assert!(history.last_skipped_snapshot().is_none());
+        let batch = history.take_batch_results();
+        assert_eq!(batch[0].history_entry_id, Some(skipped.entry_id));
+        assert_eq!(
+            batch[0].skipped_history_snapshot.unwrap().entry_id,
+            skipped.entry_id
+        );
+        assert_eq!(batch[0].skipped_history_snapshot.unwrap().limit_kib, 1);
+        assert_eq!(batch[0].result.as_ref().unwrap().row_count, 1);
+        assert!(batch[1].skipped_history_snapshot.is_none());
     }
 
     #[test]

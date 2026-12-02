@@ -5,6 +5,7 @@
   import { api, errorMessage } from '../lib/ipc';
   import { transactionLabel, transactionStatus } from '../lib/history';
   import type { HistoryTransaction, HistoryEntry, ConnectionRecord } from '../lib/types';
+  import type { HistorySnapshotCandidate } from '../lib/workspace';
   export let transaction: HistoryTransaction;
   export let connections: ConnectionRecord[];
   export let connectionId: string | null | undefined;
@@ -17,6 +18,9 @@
   export let onOpenTransaction: (transaction: HistoryTransaction) => void;
   export let onOpen: (entry: HistoryEntry) => void;
   export let onDelete: (id: number) => void;
+  export let historySnapshotsToSave: ReadonlyMap<number, HistorySnapshotCandidate>;
+  export let savingHistorySnapshots: ReadonlySet<number>;
+  export let onSaveSnapshot: (id: number) => void;
   let open = false;
   let entries: HistoryEntry[] = [];
   let total = transaction.statementCount;
@@ -63,7 +67,8 @@
     <div class="history-transaction-entries">
       <small class="history-transaction-note">{searching ? 'Matching statements · clear search for full transaction' : 'Execution order · success does not imply commit'}</small>
       {#each displayed as entry (entry.id)}
-        <HistoryEntryCard {entry} grouped {connections} {onCopy} {onCopyLog} {onOpen} {onDelete} />
+        <HistoryEntryCard {entry} grouped {connections} {onCopy} {onCopyLog} {onOpen} {onDelete}
+          onSaveSnapshot={historySnapshotsToSave.has(entry.id) ? onSaveSnapshot : undefined} savingSnapshot={savingHistorySnapshots.has(entry.id)} />
       {/each}
       {#if !searching}
         {#if error}<p class="error-text" role="alert">{error}</p><button on:click={() => load(transaction.id)}>Retry</button>{/if}

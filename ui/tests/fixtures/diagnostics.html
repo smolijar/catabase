@@ -21,23 +21,23 @@
     const count = command => { counts[command] = (counts[command] ?? 0)+1; document.getElementById('fixture-probe').textContent=JSON.stringify(counts); };
     let callback = 0;
     window.__TAURI_INTERNALS__ = { transformCallback:() => ++callback, invoke:async (command,args={}) => {
-      if (!['save_draft','tx_status','supermaven_status'].includes(command)) count(command);
+      if (!['save_draft','tx_status'].includes(command)) count(command);
       switch(command) {
         case 'plugin:event|listen': return 0;
         case 'plugin:event|unlisten': return;
-        case 'get_settings': return {poolSize:1,supermavenEnabled:false,commitMode:'smart'};
+        case 'get_settings': return {poolSize:1,commitMode:'smart'};
         case 'list_connections': return connections.map(value => ({...value}));
         case 'activate_connection': { const selected = connections.find(value => value.id === args.id); if (!selected) throw new Error('Unknown fixture connection'); for (const value of connections) value.isActive = value === selected; return {...selected}; }
         case 'disconnect_connection': { const selected = connections.find(value => value.id === args.id); if (selected) selected.isActive=false; return; }
         case 'test_connection': await new Promise(resolve=>setTimeout(resolve,150)); if(document.getElementById('offline').checked) throw new Error('postgres error: error connecting to server'); return;
         case 'connection_stats': return {active:0,idle:1,poolSize:1};
         case 'introspect_schema': return {schemas:[]};
+        case 'load_schema_snapshot': return null;
         case 'load_draft': return sessionStorage.getItem('diagnostics-fixture-draft') ?? draft;
         case 'save_draft': sessionStorage.setItem('diagnostics-fixture-draft',args.content); return;
         case 'history_page': return {entries:[],total:0};
         case 'history_stats': return {total:0,errors:0};
         case 'tx_status': return {active:false,startedAt:null};
-        case 'supermaven_status': return {enabled:false,state:'off',message:'Disabled in fixture'};
         case 'updater_status': return {currentVersion:'0.1.3',enabled:true};
         case 'check_for_update': return {currentVersion:'0.1.3',update:{version:'0.1.4',notes,publishedAt:timestamp}};
         case 'open_release_link': document.getElementById('link-probe').textContent=args.url; return;

@@ -27,6 +27,8 @@ pub type PgPool = Pool;
 pub type PooledPgClient = deadpool_postgres::Client;
 pub type PgCancelToken = CancelToken;
 
+pub(crate) const MAX_QUERY_PAGE_SIZE: usize = 10_000;
+
 mod arrays;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -307,11 +309,14 @@ pub async fn execute_on_client_observed(
     client: &PgClient,
     sql: &str,
     offset: usize,
-    page_size: usize,
+    page_size: impl Into<Option<usize>>,
     cancelled: Option<&AtomicBool>,
     reflection: &ReflectionCache,
     observer: Option<&dyn StatementObserver>,
 ) -> Result<QueryResult, CoreError> {
+    let page_size = page_size
+        .into()
+        .map(|limit| limit.clamp(1, MAX_QUERY_PAGE_SIZE));
     check_query_cancelled(cancelled)?;
     // Conservative for DDL, DO/CALL, savepoint rollbacks and compound batches.
     // Invalidate before AND after, including failures/partial batch execution.
@@ -328,8 +333,7 @@ pub async fn execute_on_client_observed(
         // Splitting this into separate requests would commit partial batches.
         execute_simple(client, sql, start, observer).await
     } else {
-        let requested_page = page_size.clamp(1, 10_000);
-        let limited_sql = auto_limit_sql(sql, offset, requested_page);
+        let limited_sql = page_size.and_then(|limit| auto_limit_sql(sql, offset, limit));
         let exec_sql = limited_sql.as_deref().unwrap_or(sql).trim();
         // Observe the same SQL sent to PostgreSQL, including failed or interrupted requests.
         if let Some(observer) = observer {
@@ -338,8 +342,7 @@ pub async fn execute_on_client_observed(
         let result = execute_reflected(
             client,
             exec_sql,
-            requested_page,
-            limited_sql.is_some(),
+            limited_sql.as_ref().and(page_size),
             cancelled,
             reflection,
         )
@@ -358,8 +361,7 @@ pub async fn execute_on_client_observed(
 async fn execute_reflected(
     client: &PgClient,
     exec_sql: &str,
-    requested_page: usize,
-    auto_limited: bool,
+    applied_limit: Option<usize>,
     cancelled: Option<&AtomicBool>,
     reflection: &ReflectionCache,
 ) -> Result<QueryResult, CoreError> {
@@ -416,10 +418,9 @@ async fn execute_reflected(
             (rows, affected, Instant::now())
         }
     };
-    let mut has_more = false;
-    if auto_limited && rows.len() > requested_page {
-        has_more = true;
-        rows.truncate(requested_page);
+    let has_more = applied_limit.is_some_and(|limit| rows.len() > limit);
+    if let Some(limit) = applied_limit {
+        rows.truncate(limit);
     }
 
     let rows = rows.iter().map(row_to_json).collect::<Vec<_>>();
@@ -458,7 +459,7 @@ async fn execute_reflected(
             metadata_queries: enrichment.queries,
             command: None,
         }),
-        auto_limited,
+        auto_limited: applied_limit.is_some(),
         has_more,
         json_values_as_text: true,
     })

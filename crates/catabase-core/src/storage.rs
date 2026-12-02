@@ -12,22 +12,24 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::{ConnectionFields, CoreError, QueryResult};
+use crate::{ConnectionFields, CoreError, QueryResult, SchemaTree};
 
 const KEYRING_SERVICE: &str = "catabase";
-const RESULT_JSON_CAP_BYTES: usize = 256 * 1024;
+pub const DEFAULT_AUTO_LIMIT_ROWS: u32 = 200;
+const DEFAULT_HISTORY_SNAPSHOT_KIB: u32 = 256;
 const KEYRING_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Serialize once from borrowed data and stop immediately at the snapshot cap.
 /// Oversized entries retain query metadata, but have no snapshot or exact size.
 struct SnapshotWriter {
     buffer: Vec<u8>,
+    cap: usize,
     exceeded: bool,
 }
 
 impl Write for SnapshotWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > RESULT_JSON_CAP_BYTES - self.buffer.len() {
+        if bytes.len() > self.cap - self.buffer.len() {
             self.exceeded = true;
             return Err(io::Error::other("history snapshot exceeds size cap"));
         }
@@ -50,9 +52,10 @@ impl HistorySnapshot {
     }
 }
 
-fn history_snapshot(result: &impl Serialize) -> Result<HistorySnapshot, CoreError> {
+fn history_snapshot(result: &impl Serialize, cap: usize) -> Result<HistorySnapshot, CoreError> {
     let mut writer = SnapshotWriter {
         buffer: Vec::new(),
+        cap,
         exceeded: false,
     };
     if let Err(error) = serde_json::to_writer(&mut writer, result) {
@@ -115,8 +118,40 @@ pub struct Storage {
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     pub pool_size: u32,
-    pub supermaven_enabled: bool,
     pub commit_mode: CommitMode,
+    #[serde(default)]
+    pub result_limits: ResultLimits,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ResultLimits {
+    pub auto_limit_enabled: bool,
+    pub auto_limit_rows: u32,
+    pub history_snapshot_kib: u32,
+}
+
+impl Default for ResultLimits {
+    fn default() -> Self {
+        Self {
+            auto_limit_enabled: true,
+            auto_limit_rows: DEFAULT_AUTO_LIMIT_ROWS,
+            history_snapshot_kib: DEFAULT_HISTORY_SNAPSHOT_KIB,
+        }
+    }
+}
+
+impl ResultLimits {
+    fn normalized(mut self) -> Self {
+        self.auto_limit_rows = self
+            .auto_limit_rows
+            .clamp(1, crate::pg::MAX_QUERY_PAGE_SIZE as u32);
+        self
+    }
+
+    fn history_cap_bytes(self) -> usize {
+        (self.history_snapshot_kib as usize).saturating_mul(1024)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -179,6 +214,13 @@ pub struct ConnectionRecord {
     pub updated_at: String,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaSnapshot {
+    pub tree: SchemaTree,
+    pub cached_at: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewHistoryEntry {
@@ -206,6 +248,8 @@ pub struct HistoryEntry {
     pub is_error: bool,
     pub error_message: Option<String>,
     pub has_result: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_snapshot_limit_kib: Option<u32>,
     pub executed_at: String,
     pub started_at: Option<String>,
     pub query_hash: String,
@@ -308,9 +352,17 @@ fn store_history_payloads(
         params![query_hash, query, query.len() as i64],
     )?;
     if let Some(snapshot) = snapshot {
-        conn.execute("INSERT OR IGNORE INTO history_results(hash, result_json, byte_size) VALUES (?1, ?2, ?3)", params![snapshot.hash, snapshot.json, snapshot.json.len() as i64])?;
+        store_history_result(conn, snapshot)?;
     }
     Ok(query_hash)
+}
+
+fn store_history_result(conn: &Connection, snapshot: &SharedSnapshot) -> Result<(), CoreError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO history_results(hash, result_json, byte_size) VALUES (?1, ?2, ?3)",
+        params![snapshot.hash, snapshot.json, snapshot.json.len() as i64],
+    )?;
+    Ok(())
 }
 
 fn collect_history_payloads(conn: &Connection) -> Result<(), CoreError> {
@@ -344,8 +396,6 @@ impl Storage {
             .and_then(|value| value.parse::<u32>().ok())
             .unwrap_or(5)
             .clamp(1, 32);
-        let supermaven_enabled =
-            setting_value(&conn, "supermaven_enabled")?.as_deref() == Some("true");
         let commit_mode = match setting_value(&conn, "commit_mode")?.as_deref() {
             Some("auto") => CommitMode::Auto,
             Some("manual") => CommitMode::Manual,
@@ -357,9 +407,24 @@ impl Storage {
         };
         Ok(Settings {
             pool_size,
-            supermaven_enabled,
             commit_mode,
+            result_limits: load_result_limits(&conn)?,
         })
+    }
+
+    pub fn result_limits(&self) -> Result<ResultLimits, CoreError> {
+        let conn = self.lock()?;
+        load_result_limits(&conn)
+    }
+
+    pub fn set_result_limits(&self, limits: ResultLimits) -> Result<ResultLimits, CoreError> {
+        let limits = limits.normalized();
+        self.lock()?.execute(
+            "INSERT INTO settings (key, value) VALUES ('result_limits', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [serde_json::to_string(&limits)?],
+        )?;
+        Ok(limits)
     }
 
     pub fn set_pool_size(&self, pool_size: u32) -> Result<u32, CoreError> {
@@ -371,12 +436,6 @@ impl Storage {
             params![normalized.to_string()],
         )?;
         Ok(normalized)
-    }
-
-    pub fn set_supermaven_enabled(&self, enabled: bool) -> Result<(), CoreError> {
-        let conn = self.lock()?;
-        conn.execute("INSERT INTO settings (key, value) VALUES ('supermaven_enabled', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![enabled.to_string()])?;
-        Ok(())
     }
 
     pub fn set_commit_mode(&self, mode: CommitMode) -> Result<(), CoreError> {
@@ -583,6 +642,60 @@ impl Storage {
         Ok(())
     }
 
+    pub fn save_schema_snapshot(
+        &self,
+        connection: &ConnectionRecord,
+        tree: &SchemaTree,
+    ) -> Result<(), CoreError> {
+        let tree = SchemaTree {
+            schemas: tree
+                .schemas
+                .iter()
+                .filter(|item| {
+                    !item.schema.starts_with("pg_temp_")
+                        && !item.schema.starts_with("pg_toast_temp_")
+                })
+                .cloned()
+                .collect(),
+        };
+        let json = serde_json::to_string(&tree)?;
+        // A refresh from before an edit or deletion must not recreate its snapshot.
+        self.lock()?.execute(
+            "INSERT INTO schema_snapshots (connection_id, schema_json, cached_at)
+             SELECT id, ?3, ?4 FROM connections WHERE id = ?1 AND updated_at = ?2
+             ON CONFLICT(connection_id) DO UPDATE SET
+                schema_json = excluded.schema_json, cached_at = excluded.cached_at",
+            params![
+                connection.id,
+                connection.updated_at,
+                json,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn schema_snapshot(
+        &self,
+        connection_id: &str,
+    ) -> Result<Option<SchemaSnapshot>, CoreError> {
+        let row: Option<(String, String)> = self
+            .lock()?
+            .query_row(
+                "SELECT schema_json, cached_at FROM schema_snapshots WHERE connection_id = ?1",
+                [connection_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(json, cached_at)| {
+            Ok(SchemaSnapshot {
+                tree: serde_json::from_str(&json)?,
+                cached_at,
+            })
+        })
+        .transpose()
+    }
+
     pub fn save_draft(&self, tab_kind: &str, content: &str) -> Result<(), CoreError> {
         let conn = self.lock()?;
         conn.execute(
@@ -611,9 +724,9 @@ impl Storage {
         let snapshot = entry
             .result_json
             .as_ref()
-            .map(history_snapshot)
+            .map(|result| history_snapshot(result, self.result_limits()?.history_cap_bytes()))
             .transpose()?;
-        self.insert_history_snapshot(entry, snapshot, finished_at)
+        self.insert_history_snapshot(entry, snapshot, finished_at, None)
     }
 
     /// Successful query history borrows the result instead of cloning it into
@@ -635,8 +748,22 @@ impl Storage {
         query: String,
         result: &QueryResult,
     ) -> Result<i64, CoreError> {
+        self.record_query_history(connection_id, transaction_id, started_at, query, result)
+            .map(|(id, _)| id)
+    }
+
+    pub(crate) fn record_query_history(
+        &self,
+        connection_id: Option<String>,
+        transaction_id: Option<String>,
+        started_at: Option<DateTime<Utc>>,
+        query: String,
+        result: &QueryResult,
+    ) -> Result<(i64, Option<u32>), CoreError> {
         let finished_at = Utc::now();
-        let mut remaining = RESULT_JSON_CAP_BYTES;
+        let limits = self.result_limits()?;
+        let cap = limits.history_cap_bytes();
+        let mut remaining = cap;
         let snapshot = if result
             .rows
             .iter()
@@ -644,9 +771,11 @@ impl Storage {
         {
             HistorySnapshot::oversized()
         } else {
-            history_snapshot(result)?
+            history_snapshot(result, cap)?
         };
-        self.insert_history_snapshot(
+        let skipped_limit = (snapshot.json.is_none() && cap > 0 && !result.columns.is_empty())
+            .then_some(limits.history_snapshot_kib);
+        let id = self.insert_history_snapshot(
             NewHistoryEntry {
                 connection_id,
                 transaction_id,
@@ -660,7 +789,9 @@ impl Storage {
             },
             Some(snapshot),
             finished_at,
-        )
+            skipped_limit,
+        )?;
+        Ok((id, skipped_limit))
     }
 
     fn insert_history_snapshot(
@@ -668,6 +799,7 @@ impl Storage {
         entry: NewHistoryEntry,
         snapshot: Option<HistorySnapshot>,
         finished_at: DateTime<Utc>,
+        skipped_limit: Option<u32>,
     ) -> Result<i64, CoreError> {
         let snapshot = snapshot
             .and_then(|snapshot| snapshot.json)
@@ -679,8 +811,9 @@ impl Storage {
         tx.execute(
             "INSERT INTO query_history (
                 connection_id, query_hash, duration_ms, row_count, result_hash, is_error,
-                error_message, result_metadata, executed_at, transaction_id, started_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                error_message, result_metadata, executed_at, transaction_id, started_at,
+                skipped_snapshot_limit_kib
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 entry.connection_id,
                 query_hash,
@@ -695,6 +828,7 @@ impl Storage {
                 finished_at.to_rfc3339(),
                 entry.transaction_id,
                 entry.started_at.map(|start| start.to_rfc3339()),
+                skipped_limit,
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -885,6 +1019,42 @@ impl Storage {
         Ok(Some(result))
     }
 
+    pub fn save_history_result(
+        &self,
+        id: i64,
+        result: &QueryResult,
+    ) -> Result<HistoryEntry, CoreError> {
+        let snapshot = shared_snapshot(serde_json::to_string(result)?)?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        store_history_result(&tx, &snapshot)?;
+        tx.execute(
+            "UPDATE query_history SET result_hash = ?2, result_metadata = ?3,
+                skipped_snapshot_limit_kib = NULL
+             WHERE id = ?1 AND result_hash IS NULL AND is_error = 0
+                AND skipped_snapshot_limit_kib IS NOT NULL AND row_count = ?4",
+            params![
+                id,
+                snapshot.hash,
+                snapshot.metadata,
+                result.row_count as i64
+            ],
+        )?;
+        let entry = tx
+            .query_row(
+                &format!("{} WHERE h.id = ?1", history_select()),
+                [id],
+                row_to_history,
+            )
+            .optional()?
+            .filter(|entry| entry.result_hash.as_deref() == Some(snapshot.hash.as_str()))
+            .ok_or_else(|| {
+                CoreError::message("This history entry is no longer available to save.")
+            })?;
+        tx.commit()?;
+        Ok(entry)
+    }
+
     pub fn history_delete(&self, id: i64) -> Result<(), CoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
@@ -931,7 +1101,21 @@ impl Storage {
                 tab_kind TEXT PRIMARY KEY,
                 content TEXT NOT NULL,
                 updated_at TEXT NOT NULL
-             );",
+             );
+
+             CREATE TABLE IF NOT EXISTS schema_snapshots (
+                connection_id TEXT PRIMARY KEY REFERENCES connections(id) ON DELETE CASCADE,
+                schema_json TEXT NOT NULL,
+                cached_at TEXT NOT NULL
+             );
+
+             CREATE TRIGGER IF NOT EXISTS invalidate_schema_snapshot
+             AFTER UPDATE OF host, port, database, username, ssl ON connections
+             WHEN OLD.host <> NEW.host OR OLD.port <> NEW.port OR OLD.database <> NEW.database
+                OR OLD.username <> NEW.username OR OLD.ssl <> NEW.ssl
+             BEGIN
+                DELETE FROM schema_snapshots WHERE connection_id = NEW.id;
+             END;",
         )?;
         let has_options: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('connections') WHERE name = 'options_json')",
@@ -993,7 +1177,8 @@ const HISTORY_EXECUTION_SIZE: &str = "24 + 1 + length(CAST(h.query_hash AS BLOB)
     COALESCE(length(CAST(h.result_hash AS BLOB)), 0) + length(CAST(h.executed_at AS BLOB)) +
     COALESCE(length(CAST(h.started_at AS BLOB)), 0) +
     COALESCE(length(CAST(h.connection_id AS BLOB)), 0) + COALESCE(length(CAST(h.error_message AS BLOB)), 0) +
-    COALESCE(length(CAST(h.result_metadata AS BLOB)), 0) + COALESCE(length(CAST(h.transaction_id AS BLOB)), 0)";
+    COALESCE(length(CAST(h.result_metadata AS BLOB)), 0) + COALESCE(length(CAST(h.transaction_id AS BLOB)), 0) +
+    CASE WHEN h.skipped_snapshot_limit_kib IS NULL THEN 0 ELSE 4 END";
 
 fn history_select() -> String {
     format!("SELECT h.id, h.connection_id, q.query, h.duration_ms, h.row_count, r.byte_size, h.is_error,
@@ -1001,7 +1186,8 @@ fn history_select() -> String {
         q.byte_size, {HISTORY_EXECUTION_SIZE},
         (SELECT COUNT(*) FROM query_history WHERE query_hash = h.query_hash),
         (SELECT COUNT(*) FROM query_history WHERE result_hash = h.result_hash),
-        t.id, t.kind, t.status, (SELECT COUNT(*) FROM query_history WHERE transaction_id = t.id), h.started_at
+        t.id, t.kind, t.status, (SELECT COUNT(*) FROM query_history WHERE transaction_id = t.id), h.started_at,
+        h.skipped_snapshot_limit_kib
         FROM query_history h JOIN history_queries q ON q.hash = h.query_hash
         LEFT JOIN history_results r ON r.hash = h.result_hash
         LEFT JOIN history_transactions t ON t.id = h.transaction_id")
@@ -1077,10 +1263,25 @@ fn migrate_history(conn: &mut Connection) -> Result<(), CoreError> {
     if !history_columns.iter().any(|name| name == "started_at") {
         tx.execute_batch("ALTER TABLE query_history ADD COLUMN started_at TEXT;")?;
     }
+    if !history_columns
+        .iter()
+        .any(|name| name == "skipped_snapshot_limit_kib")
+    {
+        tx.execute_batch(
+            "ALTER TABLE query_history ADD COLUMN skipped_snapshot_limit_kib INTEGER;",
+        )?;
+    }
     tx.execute_batch("CREATE TABLE IF NOT EXISTS history_transactions (id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_history_transaction ON query_history(transaction_id, id);")?;
     tx.commit()?;
     Ok(())
+}
+
+fn load_result_limits(conn: &Connection) -> Result<ResultLimits, CoreError> {
+    let limits = setting_value(conn, "result_limits")?
+        .and_then(|value| serde_json::from_str::<ResultLimits>(&value).ok())
+        .unwrap_or_default();
+    Ok(limits.normalized())
 }
 
 fn setting_value(conn: &Connection, key: &str) -> Result<Option<String>, rusqlite::Error> {
@@ -1146,6 +1347,7 @@ fn row_to_history(row: &rusqlite::Row<'_>) -> Result<HistoryEntry, rusqlite::Err
         is_error: row.get::<_, i64>(6)? == 1,
         error_message: row.get(7)?,
         has_result: row.get::<_, i64>(8)? == 1,
+        skipped_snapshot_limit_kib: row.get(21)?,
         executed_at: row.get(9)?,
         started_at: row.get(20)?,
         query_hash: row.get(10)?,
@@ -1250,6 +1452,8 @@ fn connection_copy_input(source: &ConnectionRecord) -> ConnectionInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RESULT_JSON_CAP_BYTES: usize = DEFAULT_HISTORY_SNAPSHOT_KIB as usize * 1024;
 
     fn history_fixture(query: &str, value: i64, ms: u128) -> NewHistoryEntry {
         NewHistoryEntry {
@@ -1539,7 +1743,6 @@ mod tests {
         let settings = storage.get_settings().unwrap();
 
         assert_eq!(settings.pool_size, 5);
-        assert!(!settings.supermaven_enabled);
         assert_eq!(settings.commit_mode, CommitMode::Smart);
     }
 
@@ -1581,24 +1784,6 @@ mod tests {
     }
 
     #[test]
-    fn supermaven_is_opt_in_and_legacy_model_settings_never_enable_it() {
-        let storage = Storage::in_memory().unwrap();
-        storage
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO settings(key,value) VALUES ('ai_model','legacy-model')",
-                [],
-            )
-            .unwrap();
-        assert!(!storage.get_settings().unwrap().supermaven_enabled);
-        storage.set_supermaven_enabled(true).unwrap();
-        assert!(storage.get_settings().unwrap().supermaven_enabled);
-        storage.set_supermaven_enabled(false).unwrap();
-        assert!(!storage.get_settings().unwrap().supermaven_enabled);
-    }
-
-    #[test]
     fn stores_drafts_and_history() {
         let storage = Storage::in_memory().unwrap();
         storage.save_draft("playground", "select 1").unwrap();
@@ -1634,7 +1819,7 @@ mod tests {
             (RESULT_JSON_CAP_BYTES - 1, false),
         ] {
             let result = "x".repeat(length);
-            let snapshot = history_snapshot(&result).unwrap();
+            let snapshot = history_snapshot(&result, RESULT_JSON_CAP_BYTES).unwrap();
             assert_eq!(snapshot.json.is_some(), stored);
             assert_eq!(
                 snapshot.json.as_ref().map(String::len),
@@ -1643,8 +1828,122 @@ mod tests {
         }
         let result =
             serde_json::json!({ "rows": [{"value": "žluťoučký\n\t\"\\\u{0000}".repeat(100_000)}] });
-        let snapshot = history_snapshot(&result).unwrap();
+        let snapshot = history_snapshot(&result, RESULT_JSON_CAP_BYTES).unwrap();
         assert!(snapshot.json.is_none());
+    }
+
+    #[test]
+    fn result_limits_persist_and_change_only_future_history_snapshots() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace.sqlite3");
+        let storage = Storage::open(&path).unwrap();
+        let defaults = storage.get_settings().unwrap().result_limits;
+        assert!(defaults.auto_limit_enabled);
+        assert_eq!(defaults.auto_limit_rows, 200);
+        assert_eq!(defaults.history_snapshot_kib, 256);
+
+        let limits = ResultLimits {
+            auto_limit_enabled: false,
+            auto_limit_rows: 750,
+            history_snapshot_kib: 1,
+        };
+        assert_eq!(storage.set_result_limits(limits).unwrap(), limits);
+        drop(storage);
+
+        let storage = Storage::open(&path).unwrap();
+        assert_eq!(storage.get_settings().unwrap().result_limits, limits);
+        let result = serde_json::from_value(serde_json::json!({
+            "columns": [], "rows": [{"body": "x".repeat(1500)}], "rowCount": 1,
+            "durationMs": 12, "autoLimited": false, "hasMore": false
+        }))
+        .unwrap();
+        let query = "select body".to_string();
+        let skipped = storage
+            .insert_query_history(None, query.clone(), &result)
+            .unwrap();
+        assert!(storage.history_result(skipped).unwrap().is_none());
+
+        storage
+            .set_result_limits(ResultLimits {
+                history_snapshot_kib: 2,
+                ..limits
+            })
+            .unwrap();
+        let saved = storage.insert_query_history(None, query, &result).unwrap();
+        assert!(storage.history_result(saved).unwrap().is_some());
+
+        storage
+            .set_result_limits(ResultLimits {
+                history_snapshot_kib: 0,
+                ..limits
+            })
+            .unwrap();
+        let sql_only = storage
+            .insert_history(history_fixture("select 42", 42, 12))
+            .unwrap();
+        assert!(storage.history_result(sql_only).unwrap().is_none());
+        assert!(storage.history_result(skipped).unwrap().is_none());
+        assert!(storage.history_result(saved).unwrap().is_some());
+        assert_eq!(storage.history_stats().unwrap().total, 3);
+    }
+
+    #[test]
+    fn explicitly_saves_an_oversized_result_on_its_existing_history_entry() {
+        let storage = Storage::in_memory().unwrap();
+        let limits = ResultLimits {
+            history_snapshot_kib: 1,
+            ..Default::default()
+        };
+        storage.set_result_limits(limits).unwrap();
+        let result: QueryResult = serde_json::from_value(serde_json::json!({
+            "columns": [{"name": "body", "typeOid": 25, "typeName": "text", "generated": false, "primaryKey": false}],
+            "rows": [{"body": "x".repeat(1500)}], "rowCount": 1,
+            "durationMs": 12, "autoLimited": true, "hasMore": true
+        }))
+        .unwrap();
+        let transaction = storage.start_history_transaction("manual").unwrap();
+        let (id, skipped) = storage
+            .record_query_history(
+                Some("example".into()),
+                Some(transaction.clone()),
+                None,
+                "select body".into(),
+                &result,
+            )
+            .unwrap();
+        assert_eq!(skipped, Some(1));
+        let before = storage.history_entries(&[id]).unwrap().remove(0);
+        assert_eq!(before.skipped_snapshot_limit_kib, Some(1));
+        assert!(storage.history_result(id).unwrap().is_none());
+
+        let saved = storage.save_history_result(id, &result).unwrap();
+        assert_eq!(saved.id, id);
+        assert_eq!(saved.executed_at, before.executed_at);
+        assert_eq!(saved.query, before.query);
+        assert_eq!(saved.transaction.unwrap().id, transaction);
+        assert!(saved.has_result);
+        assert_eq!(saved.skipped_snapshot_limit_kib, None);
+        assert_eq!(
+            storage.history_result(id).unwrap(),
+            Some(serde_json::to_value(&result).unwrap())
+        );
+        assert_eq!(
+            storage
+                .save_history_result(id, &result)
+                .unwrap()
+                .result_hash,
+            saved.result_hash
+        );
+
+        let mut different_result = result.clone();
+        different_result.rows[0]["body"] = serde_json::json!("replacement");
+        assert!(storage.save_history_result(id, &different_result).is_err());
+        assert_eq!(storage.history_storage_stats().unwrap().unique_results, 1);
+        assert_eq!(storage.history_stats().unwrap().total, 1);
+        assert_eq!(storage.result_limits().unwrap(), limits);
+        storage.history_delete(id).unwrap();
+        assert!(storage.save_history_result(id, &result).is_err());
+        assert_eq!(storage.history_storage_stats().unwrap().unique_results, 0);
     }
 
     #[test]
@@ -1782,6 +2081,61 @@ mod tests {
             Some("saved SQL")
         );
         assert!(storage.activate_connection(&first.id).unwrap().is_active);
+    }
+
+    #[test]
+    fn schema_snapshot_survives_reopen_and_stays_with_its_connection() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace.sqlite3");
+        let storage = Storage::open(&path).unwrap();
+        let connection = storage
+            .save_connection(ConnectionInput {
+                id: None,
+                name: "Development".into(),
+                host: "localhost".into(),
+                port: 5432,
+                database: "dev".into(),
+                username: "developer".into(),
+                password: None,
+                ssl: false,
+                options: Default::default(),
+            })
+            .unwrap();
+        let tree = serde_json::from_value(serde_json::json!({
+            "schemas": [
+                {"schema": "public", "name": "projects", "kind": "table", "columns": []},
+                {"schema": "pg_temp_7", "name": "scratch", "kind": "table", "columns": []}
+            ]
+        }))
+        .unwrap();
+        storage.save_schema_snapshot(&connection, &tree).unwrap();
+        storage.deactivate_connection(&connection.id).unwrap();
+        drop(storage);
+
+        let storage = Storage::open(&path).unwrap();
+        assert!(storage.active_connection().unwrap().is_none());
+        let snapshot = storage.schema_snapshot(&connection.id).unwrap().unwrap();
+        assert!(DateTime::parse_from_rfc3339(&snapshot.cached_at).is_ok());
+        assert_eq!(snapshot.tree.schemas.len(), 1);
+        assert_eq!(snapshot.tree.schemas[0].name, "projects");
+        let duplicate = storage.duplicate_connection(&connection.id).unwrap();
+        assert!(storage.schema_snapshot(&duplicate.id).unwrap().is_none());
+
+        let mut input = connection_copy_input(&connection);
+        input.id = Some(connection.id.clone());
+        input.name = "Renamed".into();
+        let renamed = storage.save_connection(input.clone()).unwrap();
+        assert!(storage.schema_snapshot(&renamed.id).unwrap().is_some());
+
+        input.database = "different_db".into();
+        let moved = storage.save_connection(input).unwrap();
+        storage.save_schema_snapshot(&renamed, &tree).unwrap();
+        assert!(storage.schema_snapshot(&moved.id).unwrap().is_none());
+
+        storage.save_schema_snapshot(&moved, &tree).unwrap();
+        storage.delete_connection(&moved.id).unwrap();
+        storage.save_schema_snapshot(&moved, &tree).unwrap();
+        assert!(storage.schema_snapshot(&moved.id).unwrap().is_none());
     }
 
     #[test]

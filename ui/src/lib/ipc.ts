@@ -4,9 +4,6 @@ import type { ExplainRequest, ExplainResult, ShareExplainRequest } from './expla
 import type { DiagnosticReport } from './diagnostics';
 import type { ExportFileRequest } from './export';
 import type {
-  SupermavenStatus,
-  SupermavenRequest,
-  SupermavenCompletion,
   AppError,
   ApplyUpdatesResult,
   CancelResult,
@@ -23,7 +20,9 @@ import type {
   ForeignKeyValues,
   QueryExecution,
   QueryResult,
+  ResultLimits,
   RowUpdate,
+  SchemaSnapshot,
   SchemaTree,
   Settings,
   StatementRange,
@@ -51,9 +50,9 @@ export const api = {
   getSettings: () => invoke<Settings>('get_settings'),
   setCommitMode: (mode: CommitMode) => invoke<CommitMode>('set_commit_mode', { mode }),
   setPoolSize: (poolSize: number) => invoke<number>('set_pool_size', { poolSize }),
-  setSupermavenEnabled: (enabled: boolean) => invoke<SupermavenStatus>('set_supermaven_enabled', { enabled }),
+  setResultLimits: (limits: ResultLimits) => invoke<ResultLimits>('set_result_limits', { limits }),
   splitSql: (sql: string, editorBoundaries = true) => invoke<StatementRange[]>('split_sql', { sql, editorBoundaries }),
-  executeQuery: (sql: string, queryToken: string, offset = 0, pageSize = 200, connectionId?: string, readOnlyReplay = false, captureBatchResults = false) =>
+  executeQuery: (sql: string, queryToken: string, offset = 0, pageSize?: number, connectionId?: string, readOnlyReplay = false, captureBatchResults = false) =>
     invoke<QueryExecution>('execute_query', { sql, queryToken, offset, pageSize, connectionId, readOnlyReplay, captureBatchResults }),
   explainQuery: (request: ExplainRequest) => invoke<ExplainResult>('explain_query', { request }),
   shareExplain: (request: ShareExplainRequest) => invoke<{ url: string }>('share_explain', { request }),
@@ -66,6 +65,7 @@ export const api = {
   txCommit: () => invoke<TxStatus>('tx_commit'),
   txRollback: () => invoke<TxStatus>('tx_rollback'),
   introspectSchema: (connectionId?: string) => invoke<SchemaTree>('introspect_schema', { connectionId }),
+  loadSchemaSnapshot: (connectionId: string) => invoke<SchemaSnapshot | null>('load_schema_snapshot', { connectionId }),
   foreignKeyValues: (connectionId: string, queryToken: string, request: ForeignKeyLookup) =>
     invoke<ForeignKeyValues>('foreign_key_values', { connectionId, queryToken, request }),
   getDdl: (schema: string, name: string, connectionId?: string) => invoke<string>('get_ddl', { schema, name, connectionId }),
@@ -77,17 +77,13 @@ export const api = {
   historyStats: () => invoke<HistoryStats>('history_stats'),
   historyStorageStats: () => invoke<HistoryStorageStats>('history_storage_stats'),
   historyGetResult: (id: number) => invoke<{ result: QueryResult | null }>('history_get_result', { id }),
+  historySaveResult: (id: number, result: QueryResult) => invoke<HistoryEntry>('history_save_result', { id, result }),
   historyDelete: (id: number) => invoke<void>('history_delete', { id }),
   historyPurge: () => invoke<void>('history_purge'),
   saveDraft: (tabKind: string, content: string) => invoke<void>('save_draft', { tabKind, content }),
   loadDraft: (tabKind: string) => invoke<string | null>('load_draft', { tabKind }),
   enableExitGuard: () => invoke<void>('enable_exit_guard'),
   finishExit: () => invoke<void>('finish_exit'),
-  supermavenStatus: () => invoke<SupermavenStatus>('supermaven_status'),
-  supermavenComplete: (request: SupermavenRequest) => invoke<SupermavenCompletion | null>('supermaven_complete', { request }),
-  supermavenCancel: (requestId: string) => invoke<void>('supermaven_cancel', { requestId }),
-  supermavenUseFree: () => invoke<void>('supermaven_use_free'),
-  supermavenOpenActivation: () => invoke<void>('supermaven_open_activation'),
   exportFile: (fileId: string, request: ExportFileRequest) => invoke<void>('export_file', { fileId, request })
 };
 

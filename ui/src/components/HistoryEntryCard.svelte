@@ -10,6 +10,8 @@
   export let onCopyLog: (entry: HistoryEntry) => void;
   export let onOpen: (entry: HistoryEntry) => void;
   export let onDelete: (id: number) => void;
+  export let onSaveSnapshot: ((id: number) => void) | undefined = undefined;
+  export let savingSnapshot = false;
   $: connectionName = connections.find(connection => connection.id === entry.connectionId)?.name ?? 'Unavailable connection';
   const copyItems = [{ id: 'sql', label: 'Copy SQL' }, { id: 'log', label: 'Copy execution log' }];
   $: sizeDetails = `Referenced content: ${formatBytes(historyEntryBytes(entry))}\nSQL: ${formatBytes(entry.querySize)} · shared by ${entry.queryReferences} executions\nResult: ${entry.hasResult ? `${formatBytes(entry.resultSize ?? 0)} · shared by ${entry.resultReferences} executions` : 'No snapshot stored'}\nExecution details: ${formatBytes(entry.executionSize)}\nLogical size, not exclusive disk usage. Shared SQL and results are stored once.${entry.queryHash ? `\nQuery hash: ${entry.queryHash}` : ''}${entry.resultHash ? `\nResult hash: ${entry.resultHash}` : ''}`;
@@ -33,4 +35,18 @@
     <small class="history-connection" title={connectionName}>{connectionName}</small>
   {/if}
   {#if entry.errorMessage}<small class="history-error" title={entry.errorMessage}>{entry.errorMessage}</small>{/if}
+  {#if entry.skippedSnapshotLimitKib != null && !entry.isError && !entry.hasResult}
+    <div class="history-snapshot-warning">
+      <small>Result exceeds {entry.skippedSnapshotLimitKib.toLocaleString()} KiB</small>
+      {#if onSaveSnapshot}
+        <button disabled={savingSnapshot} on:click={() => onSaveSnapshot?.(entry.id)}>{savingSnapshot ? 'Saving…' : 'Save anyway'}</button>
+      {/if}
+    </div>
+  {/if}
 </article>
+
+<style>
+  .history-snapshot-warning { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 3px; }
+  .history-snapshot-warning small { color: var(--warn); }
+  .history-snapshot-warning button { min-height: 22px; padding: 1px 6px; font-size: 11px; }
+</style>

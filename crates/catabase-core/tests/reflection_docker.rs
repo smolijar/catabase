@@ -261,21 +261,20 @@ async fn history_records_executed_sql_with_pagination() -> Result<(), Box<dyn Er
     let history = StatementHistory::new(&storage, "docker", &notify);
     let reflection = ReflectionCache::default();
 
-    let page = execute_on_client_observed(
-        &client,
-        "SELECT n FROM generate_series(1, 4) AS n ORDER BY n;",
-        1,
-        2,
-        None,
-        &reflection,
-        Some(&history),
-    )
-    .await?;
+    let sql = "SELECT n FROM generate_series(1, 4) AS n ORDER BY n;";
+    let page =
+        execute_on_client_observed(&client, sql, 1, 2, None, &reflection, Some(&history)).await?;
     assert!(page.auto_limited && page.has_more);
     assert_eq!(
         page.rows,
         [serde_json::json!({"n": 2}), serde_json::json!({"n": 3})]
     );
+
+    let unbounded =
+        execute_on_client_observed(&client, sql, 0, None, None, &reflection, Some(&history))
+            .await?;
+    assert!(!unbounded.auto_limited && !unbounded.has_more);
+    assert_eq!(unbounded.row_count, 4);
 
     let explicit_limit = execute_on_client_observed(
         &client,
@@ -309,15 +308,16 @@ async fn history_records_executed_sql_with_pagination() -> Result<(), Box<dyn Er
     );
 
     let entries = storage.history_page(None, 0, 10)?.entries;
-    assert_eq!(entries.len(), 3);
+    assert_eq!(entries.len(), 4);
     assert!(entries[0].is_error);
     assert_eq!(
         entries[0].query,
         format!("{incomplete_join} LIMIT 3 OFFSET 0")
     );
     assert_eq!(entries[1].query, "SELECT 42 AS n LIMIT 1;");
+    assert_eq!(entries[2].query, sql);
     assert_eq!(
-        entries[2].query,
+        entries[3].query,
         "SELECT n FROM generate_series(1, 4) AS n ORDER BY n LIMIT 3 OFFSET 1"
     );
     Ok(())
