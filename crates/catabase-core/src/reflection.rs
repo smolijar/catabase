@@ -326,6 +326,7 @@ mod tests {
             source_name: None,
             type_oid,
             type_name: "text".into(),
+            is_enum: false,
             table_oid: oid,
             table_schema: None,
             table_name: None,

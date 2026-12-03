@@ -54,6 +54,28 @@ test('expressions, generated values and unsupported placeholders are read-only',
   assert.match(assessRowEditing(result).reason, /type that cannot be safely edited/);
 });
 
+test('decoded enum labels can be edited with their exact original values', () => {
+  const status = column('status', { typeName: 'account_status', typeOid: 30_000, isEnum: true });
+  const result = data([column('id'), status], [key(['id'])], [
+    { id: 'one', status: 'verified' }, { id: 'two', status: null }
+  ]);
+  const target = assessRowEditing(result).target!;
+  assert.deepEqual(buildRowUpdates(target, result.rows, [
+    { rowIndex: 0, column: 'status', oldValue: 'verified', newValue: ' k ověření ' }
+  ])[0], {
+    schema: 'public', table: 'items', keyColumns: ['id'],
+    values: { status: ' k ověření ' }, original: { id: 'one', status: 'verified' }
+  });
+  delete status.isEnum;
+  assert.deepEqual(assessRowEditing(result).target?.editableColumns.map((column) => column.name), ['id']);
+});
+
+test('batch results explain why column metadata prevents editing', () => {
+  const result = data([{ ...column('status'), typeOid: 0, sourceName: null }], [], [{ status: 'verified' }]);
+  assert.equal(assessRowEditing(result).target, null);
+  assert.match(assessRowEditing(result).reason, /Column metadata is unavailable for this batch/);
+});
+
 test('decoded arrays are editable with original literals; legacy placeholders stay read-only', () => {
   const result = data([column('id'), column('tags', { typeName: '_text' }), column('numbers', { typeName: '_numeric' })], [key(['id'])], [{ id: 'one', tags: '[0:1]={"one",NULL}', numbers: '{"9007199254740993"}' }]);
   const target = assessRowEditing(result).target!;

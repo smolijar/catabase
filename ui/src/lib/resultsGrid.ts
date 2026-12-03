@@ -11,6 +11,7 @@ export type CellDisplayType = 'number' | 'string' | 'date' | 'boolean' | 'json' 
 // while int8/numeric values transported as exact strings are still numbers.
 export function cellDisplayType(column: ColumnMeta, value: unknown): CellDisplayType {
   if (value == null) return 'null';
+  if (column.isEnum) return 'string';
   const type = column.typeName.toLowerCase().replace(/^pg_catalog\./, '').replace(/\(\d+(?:\s*,\s*\d+)?\)/g, '').trim();
   if (arrayElementType(type)) return 'array';
   if (type === 'bytea') return 'other';
@@ -21,6 +22,11 @@ export function cellDisplayType(column: ColumnMeta, value: unknown): CellDisplay
   return 'string';
 }
 
+export function resultColumnType(column: ColumnMeta) {
+  // Saved batch results can also have the old "text" label with a zero OID.
+  return column.typeOid ? column.typeName : undefined;
+}
+
 export function columnHeaderInfo(column: ColumnMeta, schemaItems: SchemaItem[] = [], rowKeys: RowKey[] = []) {
   // Resolve origin metadata, never the display alias (or a similarly named
   // column in another table). No catalog requests are needed for tooltips.
@@ -29,7 +35,8 @@ export function columnHeaderInfo(column: ColumnMeta, schemaItems: SchemaItem[] =
   const keys = [...rowKeys, ...(table ? table.rowKeys ?? [] : [])].filter((key) => key.schema === column.tableSchema && key.table === column.tableName && key.columns.includes(column.sourceName ?? ''));
   const primaryKey = column.primaryKey || Boolean(source && source.primaryKey) || keys.some((key) => key.primaryKey);
   const foreignKeys = table ? (table.foreignKeys ?? []).filter((key) => key.columns.length > 0 && key.columns.length === key.referencedColumns.length && key.columns.includes(column.sourceName!)) : [];
-  const details = [column.name, `Type: ${column.typeName}`];
+  const typeName = resultColumnType(column);
+  const details = [column.name, typeName ? `Type: ${typeName}` : 'Type unavailable'];
   if (column.sourceName && column.tableSchema && column.tableName) details.push(`Source: ${column.tableSchema}.${column.tableName}.${column.sourceName}`);
   const nullable = column.nullable ?? (source ? source.nullable : undefined);
   if (nullable != null) details.push(nullable ? 'Nullable' : 'NOT NULL');
@@ -40,7 +47,7 @@ export function columnHeaderInfo(column: ColumnMeta, schemaItems: SchemaItem[] =
   for (const key of keys.filter((key) => !key.primaryKey)) details.push(`Unique (${key.columns.join(', ')})`);
   for (const key of foreignKeys) details.push(`Foreign key (${key.columns.join(', ')}) → ${key.referencedSchema}.${key.referencedTable} (${key.referencedColumns.join(', ')})`);
   if (column.generated || (source && source.generated)) details.push('Generated — read-only');
-  return { primaryKey, foreignKey: foreignKeys.length > 0, tooltip: [...new Set(details)].join('\n') };
+  return { typeName, primaryKey, foreignKey: foreignKeys.length > 0, tooltip: [...new Set(details)].join('\n') };
 }
 
 export function positionAfterReorder(previousRows: IndexedRow[], nextRows: IndexedRow[], position: CellPosition | null): CellPosition | null {
@@ -58,6 +65,7 @@ export function visibleRowWindow(total: number, scrollTop: number, viewportHeigh
 }
 
 export function cellKind(column: ColumnMeta): CellKind {
+  if (column.isEnum) return 'text';
   if (arrayElementType(column.typeName)) return 'array';
   const type = column.typeName.toLowerCase().replace(/^pg_catalog\./, '');
   if (type === 'bool' || type === 'boolean') return 'boolean';

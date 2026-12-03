@@ -209,6 +209,7 @@ mod tests {
             source_name: None,
             type_oid: 0,
             type_name: type_name.into(),
+            is_enum: false,
             table_oid: None,
             table_schema: None,
             table_name: None,

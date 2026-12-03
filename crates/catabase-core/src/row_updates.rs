@@ -242,7 +242,8 @@ async fn apply_batch(
                 .await
                 .map_err(CoreError::from)
                 .and_then(|rows| {
-                    ensure_one_row(rows.len() as u64, index).map(|()| Some(row_to_json(&rows[0])))
+                    ensure_one_row(rows.len() as u64, index)?;
+                    row_to_json(&rows[0]).map(Some)
                 })
         };
         if let Some(observer) = observer {

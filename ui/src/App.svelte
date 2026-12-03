@@ -2612,7 +2612,9 @@
   }
 
   function generateUpdateSql(target: EditTarget, updates: RowUpdate[]): string {
-    const columnTypes = new Map([...target.keyColumns, ...target.editableColumns].map((column) => [column.sourceName, column.typeName]));
+    const columnTypes = new Map([...target.keyColumns, ...target.editableColumns]
+      .filter((column) => !column.isEnum)
+      .map((column) => [column.sourceName, column.typeName]));
     return updates.map((update) => {
       const assignments = [
         ...Object.entries(update.values).map(([column, value]) => `${quoteIdent(column)} = ${sqlLiteral(value)}`),

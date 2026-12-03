@@ -104,7 +104,7 @@ export function createExportEncoder(format: ExportFormat) {
 
 function serializeJsonRows(result: QueryResult): string {
   const jsonColumns = new Set(result.columns
-    .filter((column) => ['json', 'jsonb'].includes(column.typeName.toLowerCase().replace(/^pg_catalog\./, '')))
+    .filter((column) => !column.isEnum && ['json', 'jsonb'].includes(column.typeName.toLowerCase().replace(/^pg_catalog\./, '')))
     .map((column) => column.name));
   const rows = result.rows.map((row) => {
     const fields = Object.entries(row)

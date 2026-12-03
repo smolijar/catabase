@@ -97,11 +97,15 @@ Results show their connection, execution time and executed SQL. The grid support
 
 Column headers show compact type information and primary/foreign-key indicators, with details in tooltips. The cell inspector distinguishes SQL NULL, empty text, JSON, arrays and scalar values. PostgreSQL array values use array literals so dimensions, lower bounds and NULL elements can be preserved.
 
+Single-statement results show the actual PostgreSQL enum labels. In a multi-statement batch, PostgreSQL returns values as text and the driver exposes only column names. The grid omits those type badges and the inspector shows **Type unavailable**.
+
 Export offers CSV, TSV and JSON. You can export loaded rows or explicitly re-run a read-only export up to 10,000 rows. Paging and re-run exports are unavailable during an open transaction; commit or roll back first.
 
 ### Review updates before applying
 
 Cell editing requires a complete primary key or usable unique key for an unambiguous source table in the selected columns. Double-click a cell or press Enter to open its details. The editor and staging controls are disabled for expressions, generated columns, unsupported types and read-only results.
+
+Run a statement on its own to edit rows from a batch result. Enum edits preserve the label exactly and PostgreSQL validates it when applying the change.
 
 Drag the divider to resize the Cell details sidebar. The width is saved.
 

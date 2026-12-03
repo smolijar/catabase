@@ -38,6 +38,8 @@ pub struct ColumnMeta {
     pub source_name: Option<String>,
     pub type_oid: u32,
     pub type_name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_enum: bool,
     pub table_oid: Option<u32>,
     pub table_schema: Option<String>,
     pub table_name: Option<String>,
@@ -407,7 +409,10 @@ async fn execute_reflected(
     }
 
     progress(QueryStage::DecodingRows);
-    let rows = rows.iter().map(row_to_json).collect::<Vec<_>>();
+    let rows = rows
+        .iter()
+        .map(row_to_json)
+        .collect::<Result<Vec<_>, _>>()?;
     let decoded_at = Instant::now();
     let total_ms = decoded_at.duration_since(start).as_secs_f64() * 1000.0;
     Ok(QueryResult {
@@ -441,6 +446,7 @@ fn column_metadata(columns: &[tokio_postgres::Column]) -> Vec<ColumnMeta> {
             source_name: None,
             type_oid: column.type_().oid(),
             type_name: column.type_().name().to_string(),
+            is_enum: matches!(column.type_().kind(), Kind::Enum(_)),
             table_oid: column.table_oid(),
             column_id: column.column_id(),
             table_schema: None,
@@ -859,13 +865,16 @@ async fn execute_simple(
         };
         match message {
             SimpleQueryMessage::RowDescription(description) => {
+                // SimpleColumn exposes only the name. Leave the PostgreSQL
+                // type and source column unknown.
                 columns = description
                     .iter()
                     .map(|column| ColumnMeta {
                         name: column.name().to_string(),
                         source_name: None,
                         type_oid: 0,
-                        type_name: "text".into(),
+                        type_name: String::new(),
+                        is_enum: false,
                         table_oid: None,
                         table_schema: None,
                         table_name: None,
@@ -877,26 +886,6 @@ async fn execute_simple(
                     .collect();
             }
             SimpleQueryMessage::Row(row) => {
-                if columns.is_empty() {
-                    columns = row
-                        .columns()
-                        .iter()
-                        .enumerate()
-                        .map(|(index, column)| ColumnMeta {
-                            name: column.name().to_string(),
-                            source_name: None,
-                            type_oid: index as u32,
-                            type_name: "text".to_string(),
-                            table_oid: None,
-                            table_schema: None,
-                            table_name: None,
-                            column_id: None,
-                            nullable: None,
-                            generated: false,
-                            primary_key: false,
-                        })
-                        .collect();
-                }
                 let mut object = serde_json::Map::new();
                 for (index, column) in row.columns().iter().enumerate() {
                     object.insert(
@@ -1010,24 +999,34 @@ fn make_tls_connector() -> MakeRustlsConnect {
     MakeRustlsConnect::new(tls_config)
 }
 
-pub(crate) fn row_to_json(row: &Row) -> Value {
+pub(crate) fn row_to_json(row: &Row) -> Result<Value, CoreError> {
     let mut object = serde_json::Map::new();
     for (index, column) in row.columns().iter().enumerate() {
         object.insert(
             column.name().to_string(),
-            cell_to_json(row, index, column.type_()),
+            cell_to_json(row, index, column.type_())?,
         );
     }
-    Value::Object(object)
+    Ok(Value::Object(object))
 }
 
-fn cell_to_json(row: &Row, index: usize, ty: &Type) -> Value {
+fn cell_to_json(row: &Row, index: usize, ty: &Type) -> Result<Value, CoreError> {
+    if matches!(ty.kind(), Kind::Enum(_)) {
+        return match row.try_get::<_, Option<EnumLabel<'_>>>(index) {
+            Ok(Some(label)) => Ok(Value::String(label.0.into())),
+            Ok(None) => Ok(Value::Null),
+            Err(error) => Err(CoreError::message(format!(
+                "Failed to decode a value of enum type {} after executing the SQL ({error}).",
+                ty.name()
+            ))),
+        };
+    }
     if matches!(ty.kind(), Kind::Array(_)) {
-        return match row.try_get::<_, Option<arrays::PgArray>>(index) {
+        return Ok(match row.try_get::<_, Option<arrays::PgArray>>(index) {
             Ok(Some(value)) => Value::String(value.0),
             Ok(None) => Value::Null,
             Err(_) => Value::String(format!("<{}>", ty.name())),
-        };
+        });
     }
     macro_rules! get_optional {
         ($type:ty) => {
@@ -1039,7 +1038,7 @@ fn cell_to_json(row: &Row, index: usize, ty: &Type) -> Value {
         };
     }
 
-    match *ty {
+    Ok(match *ty {
         Type::BOOL => get_optional!(bool),
         Type::INT2 => get_optional!(i16),
         Type::INT4 => get_optional!(i32),
@@ -1094,7 +1093,7 @@ fn cell_to_json(row: &Row, index: usize, ty: &Type) -> Value {
             .flatten()
             .map(Value::String)
             .unwrap_or(Value::String(format!("<{}>", ty.name()))),
-    }
+    })
 }
 
 fn quote_ident(input: &str) -> String {
@@ -1106,6 +1105,20 @@ fn quote_ident(input: &str) -> String {
 struct ExactNumeric(String);
 
 struct RawJson(String);
+
+struct EnumLabel<'a>(&'a str);
+
+impl<'a> FromSql<'a> for EnumLabel<'a> {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        // PostgreSQL's enum_send writes the label in the binary format too.
+        // The server can add or rename labels after the driver caches the type.
+        Ok(Self(std::str::from_utf8(raw)?))
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        matches!(ty.kind(), Kind::Enum(_))
+    }
+}
 
 impl<'a> FromSql<'a> for RawJson {
     fn from_sql(

@@ -3,7 +3,7 @@ import test from 'node:test';
 import { cellDisplayType, cellText, columnHeaderInfo, parseCellDraft, positionAfterReorder, prettyCell, sameCellValue, selectedResult, selectionText, sortedRows, visibleRowWindow } from '../src/lib/resultsGrid.ts';
 import type { ColumnMeta, QueryResult, SchemaItem } from '../src/lib/types.ts';
 
-const column = (typeName = 'text', more: Partial<ColumnMeta> = {}): ColumnMeta => ({ name: 'value', typeName, typeOid: 0, nullable: true, generated: false, primaryKey: false, ...more });
+const column = (typeName = 'text', more: Partial<ColumnMeta> = {}): ColumnMeta => ({ name: 'value', typeName, typeOid: 25, nullable: true, generated: false, primaryKey: false, ...more });
 const result = (values: unknown[], typeName = 'text'): QueryResult => ({ columns: [column(typeName)], rows: values.map((value) => ({ value })), rowCount: values.length, durationMs: 1, autoLimited: false, hasMore: false });
 
 test('display types follow PostgreSQL metadata, preserving exact numbers and numeric-looking strings', () => {
@@ -15,6 +15,9 @@ test('display types follow PostgreSQL metadata, preserving exact numbers and num
   for (const type of ['_date', 'timestamp[]', 'int4[]']) assert.equal(cellDisplayType(column(type), '{}'), 'array');
   assert.equal(cellDisplayType(column('bytea'), 'unchanged'), 'other');
   for (const type of ['text', 'int8', 'date', 'bool', 'jsonb']) assert.equal(cellDisplayType(column(type), null), 'null');
+  const enumNamedLikeBuiltin = column('timestamp', { typeOid: 30_000, isEnum: true });
+  assert.equal(cellDisplayType(enumNamedLikeBuiltin, ' k ověření '), 'string');
+  assert.equal(parseCellDraft(enumNamedLikeBuiltin, ' k ověření ', false), ' k ověření ');
 });
 
 const reflectedTable: SchemaItem = {

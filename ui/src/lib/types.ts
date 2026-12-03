@@ -70,6 +70,7 @@ export interface ColumnMeta {
   sourceName?: string | null;
   typeOid: number;
   typeName: string;
+  isEnum?: boolean;
   tableOid?: number | null;
   tableSchema?: string | null;
   tableName?: string | null;

@@ -4,7 +4,7 @@ use fallible_iterator::FallibleIterator;
 use postgres_protocol::types::{ArrayDimension, array_from_sql};
 use tokio_postgres::types::{FromSql, Kind, Type};
 
-use super::{DateTime, ExactNumeric, NaiveDate, NaiveDateTime, RawJson, Utc, Uuid};
+use super::{DateTime, EnumLabel, ExactNumeric, NaiveDate, NaiveDateTime, RawJson, Utc, Uuid};
 
 type Error = Box<dyn std::error::Error + Sync + Send>;
 
@@ -115,7 +115,7 @@ fn element_text(ty: &Type, raw: &[u8]) -> Result<String, Error> {
             text
         }
         _ => match ty.kind() {
-            Kind::Enum(_) => std::str::from_utf8(raw)?.to_string(),
+            Kind::Enum(_) => EnumLabel::from_sql(ty, raw)?.0.to_string(),
             Kind::Domain(base) => return element_text(base, raw),
             _ => return Err(format!("Unsupported array element type: {}", ty.name()).into()),
         },

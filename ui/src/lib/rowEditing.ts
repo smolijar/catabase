@@ -16,6 +16,8 @@ export interface EditTarget {
 const EDIT_TYPES = new Set(['bool', 'int2', 'int4', 'int8', 'numeric', 'float4', 'float8', 'text', 'varchar', 'bpchar', 'name', 'uuid', 'json', 'jsonb', 'date', 'timestamp', 'timestamptz']);
 
 function supportedColumn(column: ColumnMeta, rows: Record<string, unknown>[]) {
+  if (!column.typeOid) return false;
+  if (column.isEnum) return rows.every((row) => row[column.name] === null || typeof row[column.name] === 'string');
   const element = arrayElementType(column.typeName);
   if (!element) return EDIT_TYPES.has(column.typeName);
   if (!EDIT_TYPES.has(element)) return false;
@@ -30,6 +32,9 @@ function supportedColumn(column: ColumnMeta, rows: Record<string, unknown>[]) {
 export function assessRowEditing(result: QueryResult | null, rows = result?.rows ?? []): { target: EditTarget | null; reason: string } {
   const unavailable = (reason: string) => ({ target: null, reason });
   if (!result?.columns.length || !rows.length) return unavailable('Run a query that returns rows before editing.');
+  if (result.columns.every((column) => !column.typeOid)) {
+    return unavailable('Column metadata is unavailable for this batch. Run the statement on its own to edit.');
+  }
   const columns = result.columns.filter((column) => column.sourceName && column.tableSchema && column.tableName);
   const identities = new Set(columns.map((column) => JSON.stringify([column.tableSchema, column.tableName])));
   if (identities.size !== 1) return unavailable('Editing requires columns from a single source table and a complete primary key or unique key in the result.');
