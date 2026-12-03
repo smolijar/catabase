@@ -135,6 +135,7 @@
     kind: 'query' | 'load' | 'export' | 'apply' | 'explain';
     startedAt: number;
     cancelling: boolean;
+    replacesResults?: boolean;
     progress?: { steps: readonly QueryProgressStep[]; finish: ReturnType<typeof startActivity> };
   };
   type ExportSource = NonNullable<ReturnType<ResultsGrid['captureExport']>> & {
@@ -384,15 +385,17 @@
   $: visibleSidebarWidth = clampSidebarWidth(sidebarWidth, workspaceWidth);
   $: activeOperation = operation?.tabId === activeTab ? operation : null;
   $: operationText = operation
-    ? `${operation.cancelling ? 'Cancelling' : operationLabels[operation.kind]} · ${formatRunningDuration(operation.startedAt, nowMs, 'adaptive')}`
+    ? `${operation.cancelling ? 'Cancelling' : operationLabels[operation.kind]} · ${formatRunningDuration(operation.startedAt, nowMs)}`
     : '';
-  $: transactionDuration = formatRunningDuration(txStatus.startedAt, nowMs, 'adaptive');
+  $: transactionDuration = formatRunningDuration(txStatus.startedAt, nowMs);
   $: currentPoolStats = poolStatsConnectionId === activeConnection?.id ? poolStats : null;
   $: editorTab = tabs.find(tab => tab.id === activeTab);
   $: historySnapshotsToSave = new Map<number, HistorySnapshotCandidate>(tabs.flatMap(tab =>
     tab.results.flatMap(item => (item.historySnapshotCandidates ?? []).map(candidate => [candidate.entryId, candidate] as const))
   ));
-  $: resultTabs = editorTab?.results ?? [];
+  $: replacementResult = activeOperation?.replacesResults
+    ? editorTab?.results.find(item => item.id === activeOperation?.resultId) : undefined;
+  $: resultTabs = replacementResult ? [replacementResult] : editorTab?.results ?? [];
   $: selectedResult = resultTabs.find(item => item.id === editorTab?.activeResultId);
   $: resultOperation = activeOperation?.resultId === (selectedResult?.id ?? null) ? activeOperation : null;
   $: savedSnapshot = selectedResult?.savedSnapshot;
@@ -1650,17 +1653,17 @@
     } finally { queryPreparing = false; connectionMutation = null; }
     if (!connectionId) return;
     const timingStart = performance.now();
+    const previousResultId = selectedResult?.id ?? null;
     const op = beginOperation('query', connectionId);
     let completion: ActivityCompletion = 'completed';
     let errorCode: string | undefined;
     const context = liveResultContext(target, connectionId);
-    let pendingId: string | null = null;
-    if (append) {
-      const placeholder = createResultTab(crypto.randomUUID(), context, null);
-      pendingId = placeholder.id;
-      op.resultId = pendingId;
-      showQueryResults(tabId, [placeholder], true);
-    }
+    const placeholder = createResultTab(crypto.randomUUID(), context, null);
+    const pendingId = placeholder.id;
+    op.resultId = pendingId;
+    op.replacesResults = !append;
+    // Keep previous results available in case of cancellation or a connection failure.
+    showQueryResults(tabId, [placeholder], true);
     setStatus('');
     try {
       void loadConnectionStats();
@@ -1690,16 +1693,10 @@
       const incoming = statements?.length ? batchResultTabs(context, statements, normalized.code === '57014' ? null : normalized) : [];
       if (normalized.code === '57014') {
         if (incoming.length) showQueryResults(tabId, incoming, append, pendingId);
-        else if (pendingId) {
-          const tab = tabs.find(item => item.id === tabId);
-          const restoreFocus = tabId === activeTab && hasResultsFocus(document.activeElement);
-          if (tab) removeResultTab(tab, pendingId, previousId);
-          if (restoreFocus) focusActiveResult(tabId);
-        }
         setStatus(incoming.length ? `Query cancelled after ${incoming.length} completed ${incoming.length === 1 ? 'statement' : 'statements'}.` : 'Query cancelled.');
       } else if (normalized.connectionFailure === 'connect') {
         const failure = connectBeforeRunError(normalized, context.connectionName);
-        if (previousId && !append) patchResult(tabId, previousId, { error: failure });
+        if (previousResultId && !append) patchResult(tabId, previousResultId, { error: failure });
         else showQueryResults(tabId, [createResultTab(crypto.randomUUID(), context, null, failure)], append, pendingId);
       } else {
         if (!incoming.some(item => item.error)) incoming.push(createResultTab(crypto.randomUUID(), context, null, normalized));
@@ -1710,6 +1707,12 @@
         }
       }
     } finally {
+      const tab = tabs.find(item => item.id === tabId);
+      if (tab?.results.some(item => item.id === pendingId)) {
+        const restoreFocus = tabId === activeTab && hasResultsFocus(document.activeElement);
+        removeResultTab(tab, pendingId, previousResultId);
+        if (restoreFocus) focusActiveResult(tabId);
+      }
       finishOperation(op, completion, errorCode);
     }
   }

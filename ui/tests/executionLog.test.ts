@@ -59,5 +59,5 @@ test('copied query progress keeps the last phase and timings on one line', () =>
     ]
   });
   assert.equal(formatActivityLine(startedAt, 'query', summary),
-    '[2026-11-23 16:17:30.824 UTC] [Query] Run query · Bookshop · Cancelled · SQLSTATE 57014 · 1500 ms · +0 ms Get database connection → +60 ms Prepare SQL and resolve result types → +1.45 s Request cancellation');
+    '[2026-11-23 16:17:30.824 UTC] [Query] Run query · Bookshop · Cancelled · SQLSTATE 57014 · 1500 ms · +0 ms Get database connection → +60 ms Prepare SQL and resolve result types → +1.45s Request cancellation');
 });
