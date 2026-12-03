@@ -368,56 +368,28 @@ async fn execute_reflected(
     check_query_cancelled(cancelled)?;
     let start = Instant::now();
 
-    // Use a fresh unnamed Parse/Bind/Describe/Execute request for SELECT-like
-    // SQL. This saves a round trip without caching stale column origins after
-    // search_path/DDL changes. Never retry execution (WITH may perform writes).
-    let combined = crate::classify_statement(exec_sql) == crate::StatementKind::SelectLike;
-    let (mut columns, prefetched, statement, first_end, described_end) = if combined {
-        let rows = client.query_typed(exec_sql, &[]).await?;
-        if let Some(first) = rows.first() {
-            let columns = column_metadata(first.columns());
-            let end = Instant::now();
-            (columns, Some(rows), None, end, end)
-        } else {
-            // The driver's Vec<Row> API does not expose headers for zero rows.
-            // Describe with prepare only; do NOT execute SQL a second time.
-            let first_end = Instant::now();
-            check_query_cancelled(cancelled)?;
-            let description = client.prepare(exec_sql).await?;
-            let columns = column_metadata(description.columns());
-            (columns, Some(rows), None, first_end, Instant::now())
-        }
-    } else {
-        let statement = client.prepare(exec_sql).await?;
-        let columns = column_metadata(statement.columns());
-        let end = Instant::now();
-        (columns, None, Some(statement), end, end)
-    };
+    // Resolve result types before streaming rows. In tokio-postgres's combined
+    // query_typed path, pending rows can block the lookup of a custom type.
+    let statement = client.prepare(exec_sql).await?;
+    let mut columns = column_metadata(statement.columns());
+    let prepared_at = Instant::now();
     check_query_cancelled(cancelled)?;
     let enrichment = reflection.enrich(client, &mut columns, cancelled).await?;
     check_query_cancelled(cancelled)?;
     let enriched_at = Instant::now();
-    let (mut rows, affected, fetched_at) = match prefetched {
-        Some(rows) => (rows, None, enriched_at),
-        None => {
-            let statement = statement
-                .as_ref()
-                .expect("separate preparation has a statement");
-            let stream = client
-                .query_raw(statement, std::iter::empty::<&str>())
-                .await?;
-            let mut stream = std::pin::pin!(stream);
-            let rows: Vec<Row> = stream.as_mut().try_collect().await?;
-            let affected = if columns.is_empty() && rows.is_empty() {
-                stream
-                    .rows_affected()
-                    .map(|count| usize::try_from(count).unwrap_or(usize::MAX))
-            } else {
-                None
-            };
-            (rows, affected, Instant::now())
-        }
+    let stream = client
+        .query_raw(&statement, std::iter::empty::<&str>())
+        .await?;
+    let mut stream = std::pin::pin!(stream);
+    let mut rows: Vec<Row> = stream.as_mut().try_collect().await?;
+    let affected = if columns.is_empty() && rows.is_empty() {
+        stream
+            .rows_affected()
+            .map(|count| usize::try_from(count).unwrap_or(usize::MAX))
+    } else {
+        None
     };
+    let fetched_at = Instant::now();
     let has_more = applied_limit.is_some_and(|limit| rows.len() > limit);
     if let Some(limit) = applied_limit {
         rows.truncate(limit);
@@ -433,28 +405,12 @@ async fn execute_reflected(
         rows,
         duration_ms: total_ms as u128,
         timings: Some(QueryTimings {
-            prepare_ms: if combined {
-                described_end.duration_since(first_end)
-            } else {
-                first_end.duration_since(start)
-            }
-            .as_secs_f64()
-                * 1000.0,
-            metadata_ms: enriched_at.duration_since(described_end).as_secs_f64() * 1000.0,
-            execute_fetch_ms: if combined {
-                first_end.duration_since(start)
-            } else {
-                fetched_at.duration_since(enriched_at)
-            }
-            .as_secs_f64()
-                * 1000.0,
+            prepare_ms: prepared_at.duration_since(start).as_secs_f64() * 1000.0,
+            metadata_ms: enriched_at.duration_since(prepared_at).as_secs_f64() * 1000.0,
+            execute_fetch_ms: fetched_at.duration_since(enriched_at).as_secs_f64() * 1000.0,
             decode_ms: decoded_at.duration_since(fetched_at).as_secs_f64() * 1000.0,
             total_ms,
-            prepare_mode: if combined {
-                PrepareMode::Combined
-            } else {
-                PrepareMode::Separate
-            },
+            prepare_mode: PrepareMode::Separate,
             metadata_source: enrichment.source,
             metadata_queries: enrichment.queries,
             command: None,

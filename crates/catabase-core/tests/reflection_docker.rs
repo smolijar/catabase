@@ -252,6 +252,43 @@ async fn statement_history_records_manual_transactions_reviewed_edits_and_atomic
 
 #[tokio::test]
 #[ignore = "requires explicit CATABASE_TEST_CONNECTION_STORE pointing at the saved zenbase docker connection"]
+async fn cold_enum_query_fetches_all_rows_exactly_once() -> Result<(), Box<dyn Error>> {
+    let client = connect_client(&docker_fields()?).await?;
+    client
+        .batch_execute(
+            "BEGIN;
+             CREATE TEMP SEQUENCE catabase_enum_execution_probe;
+             CREATE TYPE pg_temp.catabase_enum_probe AS ENUM ('ready');",
+        )
+        .await?;
+    let reflection = ReflectionCache::default();
+    // Wide rows fill the driver's response buffer while it looks up the cold enum.
+    let sql = "SELECT 'ready'::pg_temp.catabase_enum_probe AS status,
+                      repeat('x', 8192) AS payload,
+                      nextval('pg_temp.catabase_enum_execution_probe') AS execution
+               FROM generate_series(1, 128)";
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        execute_on_client_with_reflection(&client, sql, 0, 200, None, &reflection),
+    )
+    .await
+    .expect("query with an uncached enum should finish")?;
+    assert_eq!(result.rows.len(), 128);
+    assert_eq!(result.columns[0].type_name, "catabase_enum_probe");
+    let executions: i64 = client
+        .query_one(
+            "SELECT last_value FROM pg_temp.catabase_enum_execution_probe",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(executions, 128, "each row advances the sequence once");
+    client.batch_execute("ROLLBACK").await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires explicit CATABASE_TEST_CONNECTION_STORE pointing at the saved zenbase docker connection"]
 async fn history_records_executed_sql_with_pagination() -> Result<(), Box<dyn Error>> {
     use catabase_core::{CoreError, StatementHistory, Storage, execute_on_client_observed};
 
@@ -473,7 +510,6 @@ struct Requests {
     queries: usize,
     columns: usize,
     keys: usize,
-    syncs: usize,
     executions: usize,
 }
 
@@ -725,8 +761,8 @@ async fn arrays_decode_and_edit_losslessly_on_docker() -> Result<(), Box<dyn Err
     Ok(())
 }
 
-// Count Parse messages without storing SQL, credentials or row payloads.
-// This verifies absence of round trips, not a timing threshold that could flake.
+// Count Parse and Execute messages to verify metadata lookups and executions
+// without relying on timings or storing SQL, credentials or row payloads.
 fn counted_connection(fields: &ConnectionFields) -> Result<CountedConnection, Box<dyn Error>> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let mut proxied = fields.clone();
@@ -787,9 +823,6 @@ fn counted_connection(fields: &ConnectionFields) -> Result<CountedConnection, Bo
                     counts.keys += 1;
                 }
             }
-            if header[0] == b'S' {
-                counted.lock().unwrap().syncs += 1;
-            }
             if header[0] == b'E' {
                 counted.lock().unwrap().executions += 1;
             }
@@ -844,16 +877,14 @@ async fn reflected_queries_have_no_metadata_round_trips_and_writes_still_revalid
     assert_eq!(warm.timings.as_ref().unwrap().metadata_queries, 0);
     assert_eq!(
         warm.timings.as_ref().unwrap().prepare_mode,
-        PrepareMode::Combined
+        PrepareMode::Separate
     );
-    assert_eq!(warm.timings.as_ref().unwrap().prepare_ms, 0.0);
     assert_eq!(
         *requests.lock().unwrap(),
         Requests {
             queries: 1,
             columns: 0,
             keys: 0,
-            syncs: 1,
             executions: 1
         }
     );
@@ -1209,7 +1240,6 @@ async fn reflected_queries_have_no_metadata_round_trips_and_writes_still_revalid
             queries: 1,
             columns: 0,
             keys: 0,
-            syncs: 1,
             executions: 1,
         }
     );
