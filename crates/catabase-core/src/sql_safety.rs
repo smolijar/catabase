@@ -11,8 +11,8 @@ use sqlparser::{
     ast::{Expr, Ident, ObjectName, Query, Select, Statement, TableFactor, Visit, Visitor},
     dialect::PostgreSqlDialect,
     keywords::Keyword,
-    parser::Parser,
-    tokenizer::Token,
+    parser::{Parser, ParserError},
+    tokenizer::{Token, Tokenizer},
 };
 
 /// True unless every statement is recognized as read-only. Unsupported syntax
@@ -27,15 +27,7 @@ pub fn requires_transaction(sql: &str) -> bool {
         if parser.peek_token().token == Token::EOF {
             return false;
         }
-        // sqlparser handles TABLE inside query bodies but omits it from its
-        // top-level statement dispatcher. Route that PostgreSQL shorthand to
-        // the same query parser, without rewriting the user's SQL.
-        let statement = if parser.peek_keyword(Keyword::TABLE) {
-            parser.parse_query().map(Statement::Query)
-        } else {
-            parser.parse_statement()
-        };
-        let Ok(statement) = statement else {
+        let Ok(statement) = parse_postgres_statement(&mut parser) else {
             return true;
         };
         if statement_requires_transaction(&statement) {
@@ -47,6 +39,93 @@ pub fn requires_transaction(sql: &str) -> bool {
             return true;
         }
     }
+}
+
+fn parse_postgres_statement(parser: &mut Parser<'_>) -> Result<Statement, ParserError> {
+    // sqlparser handles TABLE inside query bodies but omits it from its
+    // top-level statement dispatcher.
+    if parser.peek_keyword(Keyword::TABLE) {
+        parser.parse_query().map(Statement::Query)
+    } else {
+        parser.parse_statement()
+    }
+}
+
+pub(crate) fn auto_limit_insertion(sql: &str) -> Option<usize> {
+    let dialect = PostgreSqlDialect {};
+    let mut parser = Parser::new(&dialect).try_with_sql(sql).ok()?;
+    let statement = parse_postgres_statement(&mut parser).ok()?;
+    let Statement::Query(query) = &statement else {
+        return None;
+    };
+    if query.limit_clause.is_some()
+        || query.fetch.is_some()
+        || statement_requires_transaction(&statement)
+    {
+        return None;
+    }
+
+    let mut tokens = (0..=parser.get_current_index())
+        .rev()
+        .map(|index| parser.token_at(index))
+        .filter(|item| !matches!(item.token, Token::Whitespace(_)));
+    let last = tokens.next()?;
+    let is_keyword =
+        |token: &Token, keyword| matches!(token, Token::Word(word) if word.keyword == keyword);
+    // sqlparser represents explicit LIMIT ALL as no limit clause.
+    if is_keyword(&last.token, Keyword::ALL)
+        && tokens
+            .next()
+            .is_some_and(|item| is_keyword(&item.token, Keyword::LIMIT))
+    {
+        return None;
+    }
+    let end = last.span.end;
+    while parser.consume_token(&Token::SemiColon) {}
+    if parser.peek_token().token != Token::EOF {
+        return None;
+    }
+
+    // Token locations count characters. The insertion index counts UTF-8 bytes.
+    let mut lines = sql.split_inclusive('\n');
+    let line_start: usize = lines
+        .by_ref()
+        .take(end.line.checked_sub(1)? as usize)
+        .map(str::len)
+        .sum();
+    let column_offset: usize = sql
+        .get(line_start..)?
+        .chars()
+        .take(end.column.checked_sub(1)? as usize)
+        .map(char::len_utf8)
+        .sum();
+    Some(line_start + column_offset)
+}
+
+pub(crate) fn batch_has_simple_boundaries(sql: &str) -> bool {
+    let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize() else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut after_begin = false;
+    for token in tokens
+        .into_iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_)))
+    {
+        // A semicolon inside a rule's action list or an unquoted SQL routine
+        // body can belong to that definition. Preserve those batches verbatim.
+        match &token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::SemiColon if depth > 0 => return false,
+            Token::Word(word) if after_begin && word.value.eq_ignore_ascii_case("atomic") => {
+                return false;
+            }
+            _ => {}
+        }
+        after_begin = matches!(token, Token::Word(word) if word.keyword == Keyword::BEGIN);
+    }
+    true
 }
 
 fn statement_requires_transaction(statement: &Statement) -> bool {

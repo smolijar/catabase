@@ -76,6 +76,7 @@
       <StatementPreviews {statements} {themeKey} action={multiple ? statementApproval : undefined} />
       <label for="explain-preamble">Explain preamble</label>
       <textarea {...literalTextAttributes} id="explain-preamble" class="preamble" rows="2" bind:value={options.preamble} disabled={state.busy}></textarea>
+      <p class="help">Explain uses the SQL as written, including its own LIMIT and OFFSET. Auto-limit applies to Run.</p>
       <Switch label="Use second result" bind:checked={options.useSecondResult} disabled={state.busy} />
       <p class="help">{options.useSecondResult ? 'Run EXPLAIN twice per statement and keep the second plan, after the first run has warmed the cache.' : 'Run EXPLAIN once per statement and keep that plan.'}</p>
       <div class="effect-note">With ANALYZE, each selected query executes{options.useSecondResult ? ' twice' : ''}, including writes. {transactionActive ? 'This will use your open transaction.' : 'Writes can commit immediately in any commit mode.'}</div>

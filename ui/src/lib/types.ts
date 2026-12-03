@@ -99,6 +99,7 @@ export interface QueryResult {
 
 export interface BatchStatement {
   statement: StatementRange;
+  executedSql?: string;
   result: QueryResult | null;
   durationMs: number;
   historyEntryId: number | null;

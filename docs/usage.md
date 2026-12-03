@@ -93,7 +93,7 @@ Cancel sends PostgreSQL's cancellation signal. An unresponsive connection is clo
 
 Results show their connection, execution time and executed SQL. The grid supports column resizing, cell/range selection, copying and sorting of loaded rows. Scrolling to the end requests the next batch when auto-limited results have more rows. Paging re-runs the original query in a read-only transaction and remains tied to its original connection and SQL.
 
-**Settings → Result limits** lets you turn auto-limit off or set the number of rows per batch. The default is 200 rows for eligible single-statement queries without a row limit.
+**Settings → Result limits** lets you turn auto-limit off or set the number of rows to load per statement. The default is 200 rows for eligible read queries, including each eligible statement in a multi-statement batch. Run a batch statement on its own to load or export additional pages. Explain uses the SQL as written, including any explicit limits.
 
 Column headers show compact type information and primary/foreign-key indicators, with details in tooltips. The cell inspector distinguishes SQL NULL, empty text, JSON, arrays and scalar values. PostgreSQL array values use array literals so dimensions, lower bounds and NULL elements can be preserved.
 

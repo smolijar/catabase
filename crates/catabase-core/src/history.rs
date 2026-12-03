@@ -14,6 +14,8 @@ use crate::{CoreError, NewHistoryEntry, QueryResult, StatementRange, Storage};
 #[serde(rename_all = "camelCase")]
 pub struct BatchStatement {
     pub statement: StatementRange,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executed_sql: Option<String>,
     pub result: Option<QueryResult>,
     pub duration_ms: u128,
     pub history_entry_id: Option<i64>,
@@ -49,12 +51,19 @@ pub trait StatementObserver: Send + Sync {
 
     fn progress(&self, _stage: QueryStage) {}
 
-    fn batch_result(&self, statement: &StatementRange, result: &mut QueryResult) {
-        self.finished(&statement.text, Ok(result), result.duration_ms);
+    fn batch_result(&self, _statement: &StatementRange, sql: &str, result: &mut QueryResult) {
+        self.finished(sql, Ok(result), result.duration_ms);
     }
 
-    fn batch_error(&self, statement: &StatementRange, error: &CoreError, duration_ms: u128) {
-        self.finished(&statement.text, Err(error), duration_ms);
+    fn batch_error(
+        &self,
+        _statement: &StatementRange,
+        sql: &str,
+        error: &CoreError,
+        duration_ms: u128,
+        _position: Option<usize>,
+    ) {
+        self.finished(sql, Err(error), duration_ms);
     }
 }
 
@@ -74,6 +83,7 @@ struct RecordingState {
     saved_ids: Vec<i64>,
     last_skipped_snapshot: Option<SkippedHistorySnapshot>,
     batch: Option<Vec<BatchStatement>>,
+    batch_error_position: Option<Option<usize>>,
     save_time: Duration,
 }
 
@@ -110,6 +120,12 @@ impl<'a> StatementHistory<'a> {
 
     pub fn take_batch_results(&self) -> Vec<BatchStatement> {
         self.state.lock().unwrap().batch.take().unwrap_or_default()
+    }
+
+    /// Outer None means no batch error was recorded. Inner None means the
+    /// server supplied no position in the editor's SQL.
+    pub fn batch_error_position(&self) -> Option<Option<usize>> {
+        self.state.lock().unwrap().batch_error_position
     }
 
     pub fn set_transaction(&self, id: Option<String>) {
@@ -257,15 +273,16 @@ impl StatementObserver for StatementHistory<'_> {
         self.finish_statement(sql, result, duration_ms);
     }
 
-    fn batch_result(&self, statement: &StatementRange, result: &mut QueryResult) {
+    fn batch_result(&self, statement: &StatementRange, sql: &str, result: &mut QueryResult) {
         let duration_ms = result.duration_ms;
         let (history_entry_id, skipped_history_snapshot) = self
-            .finish_statement(&statement.text, Ok(result), duration_ms)
+            .finish_statement(sql, Ok(result), duration_ms)
             .map_or((None, None), |(id, skipped)| (Some(id), skipped));
         if let Some(batch) = self.state.lock().unwrap().batch.as_mut() {
             let summary = QueryResult::command(result.row_count, duration_ms);
             batch.push(BatchStatement {
                 statement: statement.clone(),
+                executed_sql: (sql != statement.text).then(|| sql.to_owned()),
                 result: Some(std::mem::replace(result, summary)),
                 duration_ms,
                 history_entry_id,
@@ -274,13 +291,23 @@ impl StatementObserver for StatementHistory<'_> {
         }
     }
 
-    fn batch_error(&self, statement: &StatementRange, error: &CoreError, duration_ms: u128) {
+    fn batch_error(
+        &self,
+        statement: &StatementRange,
+        sql: &str,
+        error: &CoreError,
+        duration_ms: u128,
+        position: Option<usize>,
+    ) {
         let history_entry_id = self
-            .finish_statement(&statement.text, Err(error), duration_ms)
+            .finish_statement(sql, Err(error), duration_ms)
             .map(|(id, _)| id);
-        if let Some(batch) = self.state.lock().unwrap().batch.as_mut() {
+        let mut state = self.state.lock().unwrap();
+        state.batch_error_position = Some(position);
+        if let Some(batch) = state.batch.as_mut() {
             batch.push(BatchStatement {
                 statement: statement.clone(),
+                executed_sql: (sql != statement.text).then(|| sql.to_owned()),
                 result: None,
                 duration_ms,
                 history_entry_id,
@@ -372,9 +399,15 @@ mod tests {
         let mut result = QueryResult::command(1, 2);
         result.rows = vec![serde_json::json!({ "value": "1" })];
         history.started(&ranges[0].text);
-        history.batch_result(&ranges[0], &mut result);
+        history.batch_result(&ranges[0], &ranges[0].text, &mut result);
         history.started(&ranges[1].text);
-        history.batch_error(&ranges[1], &CoreError::message("Column missing"), 3);
+        history.batch_error(
+            &ranges[1],
+            &ranges[1].text,
+            &CoreError::message("Column missing"),
+            3,
+            None,
+        );
 
         let ids = history.take_saved_ids();
         let batch = history.take_batch_results();
@@ -409,10 +442,16 @@ mod tests {
             "durationMs": 12, "autoLimited": false, "hasMore": false
         })).unwrap();
         history.started(&ranges[0].text);
-        history.batch_result(&ranges[0], &mut result);
+        history.batch_result(&ranges[0], &ranges[0].text, &mut result);
         let skipped = history.last_skipped_snapshot().unwrap();
         history.started(&ranges[1].text);
-        history.batch_error(&ranges[1], &CoreError::message("Column missing"), 3);
+        history.batch_error(
+            &ranges[1],
+            &ranges[1].text,
+            &CoreError::message("Column missing"),
+            3,
+            None,
+        );
 
         assert!(history.last_skipped_snapshot().is_none());
         let batch = history.take_batch_results();

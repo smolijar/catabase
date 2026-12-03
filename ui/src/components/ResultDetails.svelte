@@ -36,7 +36,7 @@
         <button on:click={() => onCopyLog(ids)}><Icon name="copy" size={12} /> Copy execution log</button>
       {/if}
     </div>
-    <SqlPreview sql={context.execution.sql} {themeKey} />
+    <SqlPreview sql={context.executedSql ?? context.execution.sql} {themeKey} />
   </section>
 </div>
 

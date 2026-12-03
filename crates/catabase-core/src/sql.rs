@@ -493,33 +493,25 @@ pub fn transaction_activity_scope(sql: &str) -> (bool, bool) {
 }
 
 pub fn auto_limit_sql(sql: &str, offset: usize, page_size: usize) -> Option<String> {
-    if classify_statement(sql) != StatementKind::SelectLike
-        || crate::requires_transaction(sql)
-        || has_limit_or_fetch(sql)
-    {
-        return None;
-    }
-
-    let lower = sql.to_ascii_lowercase();
-    if lower.contains(" for update") || lower.contains(" for share") || lower.contains(" into ") {
-        return None;
-    }
-
-    let base = sql.trim().trim_end_matches(';').trim_end();
-    Some(format!(
-        "{base} LIMIT {} OFFSET {offset}",
-        page_size.saturating_add(1)
-    ))
+    let (at, clause) = auto_limit_clause(sql, offset, page_size)?;
+    let mut limited = sql.to_owned();
+    limited.insert_str(at, &clause);
+    Some(limited.trim().trim_end_matches(';').trim_end().to_owned())
 }
 
-fn has_limit_or_fetch(sql: &str) -> bool {
-    let lower = sql.to_ascii_lowercase();
-    lower.contains(" limit ")
-        || lower.contains("\nlimit ")
-        || lower.contains("\tlimit ")
-        || lower.contains(" fetch ")
-        || lower.contains("\nfetch ")
-        || lower.trim_end().ends_with(" limit")
+pub(crate) fn auto_limit_clause(
+    sql: &str,
+    offset: usize,
+    page_size: usize,
+) -> Option<(usize, String)> {
+    if classify_statement(sql) != StatementKind::SelectLike {
+        return None;
+    }
+    let at = crate::sql_safety::auto_limit_insertion(sql)?;
+    Some((
+        at,
+        format!(" LIMIT {} OFFSET {offset}", page_size.saturating_add(1)),
+    ))
 }
 
 fn strip_leading_comments(mut sql: &str) -> &str {
@@ -1052,6 +1044,27 @@ SELECT name FROM LANDLORDS"#;
             "select * from cats LIMIT 101 OFFSET 200"
         );
         assert!(auto_limit_sql("select * from cats limit 10", 0, 100).is_none());
+    }
+
+    #[test]
+    fn auto_limit_targets_the_outer_query_and_precedes_trailing_comments() {
+        let query = "SELECT n\nFROM (SELECT 1 AS n LIMIT 1) AS q -- žába";
+        assert_eq!(
+            auto_limit_sql(query, 0, 200).as_deref(),
+            Some("SELECT n\nFROM (SELECT 1 AS n LIMIT 1) AS q LIMIT 201 OFFSET 0 -- žába")
+        );
+        assert_eq!(
+            auto_limit_sql("SELECT 'limit and fetch 🙂';", 0, 200).as_deref(),
+            Some("SELECT 'limit and fetch 🙂' LIMIT 201 OFFSET 0")
+        );
+        for sql in [
+            "SELECT 1 LIMIT ALL",
+            "SELECT 1 FETCH FIRST 2 ROWS ONLY",
+            "SELECT 1 OFFSET 2",
+            "SELECT 1; SELECT 2",
+        ] {
+            assert!(auto_limit_sql(sql, 0, 200).is_none(), "{sql}");
+        }
     }
 
     #[test]

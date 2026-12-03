@@ -89,6 +89,37 @@ async fn two_runs_return_second_plan_and_skip_automatic_transactions() -> Result
 
 #[tokio::test]
 #[ignore = "requires explicit CATABASE_TEST_CONNECTION_STORE for saved zenbase docker"]
+async fn explain_preserves_each_selected_statements_limits() -> Result<(), Box<dyn Error>> {
+    let (active, pool) = fixture_pool().await?;
+    let client = checkout_pool_client(&pool).await?;
+    let storage = Storage::in_memory()?;
+    let notify = |saved: Result<(), CoreError>| saved.unwrap();
+    let history = StatementHistory::new(&storage, &active.id, &notify);
+    let reflection = ReflectionCache::default();
+    let cancellation = QueryCancellation::default();
+    let session = ExplainSession {
+        client: &client,
+        reflection: &reflection,
+        history: &history,
+        cancellation: &cancellation,
+        ssl: false,
+    };
+    for (query, expected_rows) in [
+        ("SELECT n FROM generate_series(1, 10032) AS n", 10032),
+        ("SELECT n FROM generate_series(1, 10032) AS n LIMIT 3", 3),
+    ] {
+        let sql = build_explain_sql(query, DEFAULT_EXPLAIN_PREAMBLE)?;
+        let result = session.run(&sql, true, |_, _| {}).await?;
+        let plan: Value = serde_json::from_str(&result.plan)?;
+        assert_eq!(plan[0]["Plan"]["Actual Rows"], expected_rows);
+        let entries = storage.history_page(None, 0, 2)?.entries;
+        assert!(entries.iter().all(|entry| entry.query == sql));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires explicit CATABASE_TEST_CONNECTION_STORE for saved zenbase docker"]
 async fn explain_reuses_existing_transaction_and_can_return_text_plan() -> Result<(), Box<dyn Error>>
 {
     let (active, pool) = fixture_pool().await?;

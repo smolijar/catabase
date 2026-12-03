@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    ops::Range,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -19,7 +20,10 @@ use uuid::Uuid;
 
 use crate::{
     ConnectionFields, CoreError, QueryStage, ReflectionCache, RowKey, StatementObserver,
-    row_keys::load_row_keys, sql::auto_limit_sql,
+    StatementRange,
+    row_keys::load_row_keys,
+    sql::{auto_limit_clause, auto_limit_sql},
+    sql_safety::batch_has_simple_boundaries,
 };
 
 pub type PgClient = TokioPgClient;
@@ -322,18 +326,18 @@ pub async fn execute_on_client_observed(
     check_query_cancelled(cancelled)?;
     // Conservative for DDL, DO/CALL, savepoint rollbacks and compound batches.
     // Invalidate before AND after, including failures/partial batch execution.
-    let invalidates = crate::split_statements(sql).iter().any(|statement| {
+    let statements = crate::split_statements(sql);
+    let invalidates = statements.iter().any(|statement| {
         crate::classify_statement(&statement.text) != crate::StatementKind::SelectLike
     });
     if invalidates {
         reflection.invalidate();
     }
-    let batch = crate::split_statements(sql).len() > 1;
     let start = Instant::now();
-    let result = if batch {
+    let result = if statements.len() > 1 {
         // Keep PostgreSQL's single-message, implicit-transaction semantics.
         // Splitting this into separate requests would commit partial batches.
-        execute_simple(client, sql, start, observer).await
+        execute_simple(client, sql, statements, start, offset, page_size, observer).await
     } else {
         let limited_sql = page_size.and_then(|limit| auto_limit_sql(sql, offset, limit));
         let exec_sql = limited_sql.as_deref().unwrap_or(sql).trim();
@@ -804,20 +808,67 @@ pub async fn get_ddl_on_client(
     Ok(ddl)
 }
 
+struct BatchSegment {
+    statement: StatementRange,
+    sent: Range<usize>,
+    inserted_limit: Option<Range<usize>>,
+}
+
+fn prepare_batch(
+    sql: &str,
+    statements: Vec<StatementRange>,
+    offset: usize,
+    page_size: Option<usize>,
+) -> (String, Vec<BatchSegment>) {
+    let page_size = page_size.filter(|_| batch_has_simple_boundaries(sql));
+    let mut sent_sql = String::with_capacity(sql.len());
+    let mut segments = Vec::with_capacity(statements.len());
+    let mut previous_end = 0;
+    for statement in statements {
+        sent_sql.push_str(&sql[previous_end..statement.start]);
+        let start = sent_sql.len();
+        let source = &sql[statement.start..statement.end];
+        let inserted_limit = if let Some((at, clause)) =
+            page_size.and_then(|limit| auto_limit_clause(source, offset, limit))
+        {
+            sent_sql.push_str(&source[..at]);
+            let insertion_start = sent_sql.len();
+            sent_sql.push_str(&clause);
+            let insertion_end = sent_sql.len();
+            sent_sql.push_str(&source[at..]);
+            Some(insertion_start..insertion_end)
+        } else {
+            sent_sql.push_str(source);
+            None
+        };
+        previous_end = statement.end;
+        segments.push(BatchSegment {
+            statement,
+            sent: start..sent_sql.len(),
+            inserted_limit,
+        });
+    }
+    sent_sql.push_str(&sql[previous_end..]);
+    (sent_sql, segments)
+}
+
 async fn execute_simple(
     client: &PgClient,
     sql: &str,
+    statements: Vec<StatementRange>,
     start: Instant,
+    offset: usize,
+    page_size: Option<usize>,
     observer: Option<&dyn StatementObserver>,
 ) -> Result<QueryResult, CoreError> {
-    let statements = crate::split_statements(sql);
+    let (sent_sql, segments) = prepare_batch(sql, statements, offset, page_size);
     let mut index = 0;
     let mut statement_start = start;
     if let Some(observer) = observer {
-        observer.started(&statements[0].text);
+        observer.started(sent_sql[segments[0].sent.clone()].trim());
         observer.progress(QueryStage::ExecutingBatch);
     }
-    let messages = client.simple_query_raw(sql).await?;
+    let messages = client.simple_query_raw(&sent_sql).await?;
     let mut messages = std::pin::pin!(messages);
     let mut columns = Vec::new();
     let mut rows = Vec::new();
@@ -829,36 +880,51 @@ async fn execute_simple(
             Ok(None) => break,
             Err(error) => {
                 let error = CoreError::from(error);
+                let sent_position = match &error {
+                    CoreError::Postgres(pg) => {
+                        pg.as_db_error().and_then(|db| match db.position() {
+                            Some(tokio_postgres::error::ErrorPosition::Original(position)) => {
+                                Some(*position as usize)
+                            }
+                            _ => None, // Internal positions refer to a function's own SQL.
+                        })
+                    }
+                    _ => None,
+                };
+                let sent_byte = sent_position.and_then(|position| {
+                    sent_sql
+                        .char_indices()
+                        .map(|(byte, _)| byte)
+                        .chain(std::iter::once(sent_sql.len()))
+                        .nth(position.saturating_sub(1))
+                });
                 // PostgreSQL parses the entire batch before executing it. An
                 // initial syntax error can belong to a later statement.
-                let original_position = if index == 0 {
-                    match &error {
-                        CoreError::Postgres(pg) => {
-                            pg.as_db_error().and_then(|db| match db.position() {
-                                Some(tokio_postgres::error::ErrorPosition::Original(position)) => {
-                                    Some(*position as usize)
-                                }
-                                _ => None, // Internal positions refer to a function's SQL, not this batch.
-                            })
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                let failed = original_position
-                    .and_then(|position| {
-                        let byte = sql
-                            .char_indices()
-                            .nth(position.saturating_sub(1))
-                            .map(|(byte, _)| byte)?;
-                        statements
+                let failed = sent_byte
+                    .filter(|_| index == 0)
+                    .and_then(|byte| {
+                        segments
                             .iter()
-                            .find(|statement| statement.start <= byte && byte < statement.end)
+                            .find(|segment| byte < segment.sent.end)
+                            .or_else(|| segments.last())
                     })
-                    .or_else(|| statements.get(index));
+                    .or_else(|| segments.get(index));
                 if let (Some(observer), Some(failed)) = (observer, failed) {
-                    observer.batch_error(failed, &error, statement_start.elapsed().as_millis());
+                    let original_position = sent_byte.map(|byte| {
+                        let added_bytes: usize = segments
+                            .iter()
+                            .filter_map(|segment| segment.inserted_limit.as_ref())
+                            .map(|limit| byte.saturating_sub(limit.start).min(limit.len()))
+                            .sum();
+                        sql[..byte - added_bytes].chars().count() + 1
+                    });
+                    observer.batch_error(
+                        &failed.statement,
+                        sent_sql[failed.sent.clone()].trim(),
+                        &error,
+                        statement_start.elapsed().as_millis(),
+                        original_position,
+                    );
                 }
                 return Err(error);
             }
@@ -896,20 +962,39 @@ async fn execute_simple(
                 rows.push(Value::Object(object));
             }
             SimpleQueryMessage::CommandComplete(affected) => {
+                let segment = segments.get(index);
+                let applied_limit = segment
+                    .filter(|segment| segment.inserted_limit.is_some())
+                    .and(page_size);
+                let has_more = applied_limit.is_some_and(|limit| rows.len() > limit);
+                if let Some(limit) = applied_limit {
+                    rows.truncate(limit);
+                }
                 last = QueryResult {
                     columns: std::mem::take(&mut columns),
+                    row_count: if applied_limit.is_some() {
+                        rows.len()
+                    } else {
+                        affected as usize
+                    },
                     rows: std::mem::take(&mut rows),
-                    ..QueryResult::command(affected as usize, statement_start.elapsed().as_millis())
+                    auto_limited: applied_limit.is_some(),
+                    has_more,
+                    ..QueryResult::command(0, statement_start.elapsed().as_millis())
                 };
                 let save_start = Instant::now();
-                if let (Some(observer), Some(statement)) = (observer, statements.get(index)) {
-                    observer.batch_result(statement, &mut last);
+                if let (Some(observer), Some(segment)) = (observer, segment) {
+                    observer.batch_result(
+                        &segment.statement,
+                        sent_sql[segment.sent.clone()].trim(),
+                        &mut last,
+                    );
                 }
                 history_time += save_start.elapsed();
                 index += 1;
                 statement_start = Instant::now();
-                if let (Some(observer), Some(statement)) = (observer, statements.get(index)) {
-                    observer.started(&statement.text);
+                if let (Some(observer), Some(segment)) = (observer, segments.get(index)) {
+                    observer.started(sent_sql[segment.sent.clone()].trim());
                 }
             }
             _ => {}

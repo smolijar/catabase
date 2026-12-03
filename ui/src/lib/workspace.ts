@@ -3,6 +3,8 @@ import type { AppError, ExecutionTarget, HistoryEntry, QueryResult, SkippedHisto
 
 export interface ResultContext {
   execution: ExecutionTarget;
+  executedSql?: string;
+  fromBatch?: boolean;
   connectionId: string | null;
   connectionName: string;
   executedAt: string;

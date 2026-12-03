@@ -599,6 +599,9 @@ async fn execute_query(
             Err(error) => {
                 history.rejected(&sql, &error);
                 let mut error = AppError::from(error);
+                if let Some(position) = history.batch_error_position() {
+                    error.position = position;
+                }
                 error.statements = statements;
                 if error.code.as_deref() == Some("25001")
                     && state.tx.lock().await.is_some()

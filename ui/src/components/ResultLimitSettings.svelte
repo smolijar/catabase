@@ -30,7 +30,7 @@
     Rows per batch
     <input {...literalTextAttributes} type="number" min="1" max={maxRows} required bind:value={autoLimitRows} {disabled} />
   </label>
-  <p>Auto-limit applies to eligible single-statement queries. Load more uses this batch size.</p>
+  <p>Auto-limit applies to each eligible statement. Load more uses the same row count.</p>
   <label>
     History snapshot limit (KiB)
     <input {...literalTextAttributes} type="number" min="0" max={maxSnapshotKib} required bind:value={historySnapshotKib} {disabled} />

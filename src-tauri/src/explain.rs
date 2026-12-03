@@ -120,7 +120,7 @@ impl ExplainSession<'_> {
                         self.client,
                         sql,
                         0,
-                        10_000,
+                        None,
                         Some(self.cancellation.flag()),
                         self.reflection,
                         Some(self.history),

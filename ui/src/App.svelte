@@ -422,9 +422,10 @@
     : resultSession?.snapshot ? 'History snapshots are read-only. Re-run the query to edit.'
     : result && !resultUsable ? 'Re-run this query on its original connection before editing.'
     : editEligibility.reason;
-  $: canLoadMore = Boolean(result?.autoLimited && result.hasMore && resultUsable && !txStatus.active && !running && !connectionMutation && !pendingChanges.length);
+  const batchPagingNote = 'Run this statement on its own to fetch more rows.';
+  $: canLoadMore = Boolean(result?.autoLimited && result.hasMore && resultUsable && !resultSession?.fromBatch && !txStatus.active && !running && !connectionMutation && !pendingChanges.length);
   $: loadMoreBlockedReason = result?.autoLimited && result.hasMore && resultUsable
-    ? txStatus.active ? 'Commit or roll back to load more' : pendingChanges.length ? 'Apply or discard edits to load more' : ''
+    ? resultSession?.fromBatch ? batchPagingNote : txStatus.active ? 'Commit or roll back to load more' : pendingChanges.length ? 'Apply or discard edits to load more' : ''
     : '';
   $: offlineSchemaConnection = !liveConnectionId && sidebarOpen && sidebar === 'schema'
     ? resumeConnection(connections, tabConnectionId, connectionScope === 'global' ? globalConnectionId ?? lastConnectionId : lastConnectionId, focusedConnectionLocked)
@@ -1462,10 +1463,10 @@
   }
 
   function batchResultTabs(context: ResultContext, statements: BatchStatement[], error: AppError | null, feedback?: QueryResult['commitFeedback']) {
-    return statements.flatMap(({ statement, result, durationMs, historyEntryId, skippedHistorySnapshot }) => {
+    return statements.flatMap(({ statement, executedSql, result, durationMs, historyEntryId, skippedHistorySnapshot }) => {
       if (!result && !error) return [];
       const statementContext = {
-        ...context, durationMs,
+        ...context, durationMs, executedSql, fromBatch: true,
         execution: { sql: statement.text, start: context.execution.start + statement.start, end: context.execution.start + statement.end },
         historyEntryIds: historyEntryId == null ? undefined : [historyEntryId]
       };
@@ -1729,7 +1730,7 @@
   }
 
   async function loadMoreRows() {
-    if (!result || !result.autoLimited || !result.hasMore || !resultSession || !resultUsable || txStatus.active || operation || connectionMutation || !tabConnectionId) return;
+    if (!result || !result.autoLimited || !result.hasMore || !resultSession || resultSession.fromBatch || !resultUsable || txStatus.active || operation || connectionMutation || !tabConnectionId) return;
     if (pendingChanges.length) { flash('Apply or discard staged edits before loading more rows.'); return; }
     const session = { ...resultSession, data: result };
     const op = beginOperation('load', tabConnectionId);
@@ -2405,6 +2406,7 @@
 
   function exportPagingReason(source: QueryResult) {
     if (!source.autoLimited) return 'This result is already fully loaded.';
+    if (resultSession?.fromBatch) return source.hasMore ? batchPagingNote : 'This result is already fully loaded.';
     if (txStatus.active) return 'Commit or roll back to export by re-running the query.';
     if (!resultUsable) return 'Run the query on its original connection to export more rows.';
     if (operation || connectionMutation || queryPreparing) return 'Wait for the current operation to finish to export more rows.';

@@ -191,3 +191,144 @@ async fn enum_values_round_trip_and_batch_types_remain_unknown() -> Result<(), B
     client.batch_execute("ROLLBACK").await?;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires the disposable PostgreSQL fixture in docs/development.md"]
+async fn batch_limits_each_eligible_statement_and_records_the_sql_sent()
+-> Result<(), Box<dyn Error>> {
+    let client = fixture_client().await?;
+    client
+        .batch_execute("CREATE TEMP TABLE batch_limit_rows (n int)")
+        .await?;
+    let storage = Storage::in_memory()?;
+    let cache = ReflectionCache::default();
+    let notify = |saved: Result<(), CoreError>| saved.unwrap();
+    let history = StatementHistory::new(&storage, "fixture", &notify).collect_batch_results();
+    let select = "SELECT n FROM generate_series(1, 5) AS n ORDER BY n";
+    let sql = format!(
+        "{select};\n{select} -- trailing comment žába\n;\n{select} LIMIT 4;\n\
+         INSERT INTO batch_limit_rows SELECT n FROM generate_series(1, 5) AS n RETURNING n;\n\
+         EXPLAIN (ANALYZE, FORMAT JSON) {select};"
+    );
+    execute_on_client_observed(&client, &sql, 0, 2, None, &cache, Some(&history)).await?;
+    let results = history.take_batch_results();
+    let entries = storage.history_page(None, 0, 10)?.entries;
+    assert_eq!(results.len(), 5);
+    assert_eq!(entries.len(), results.len());
+    for (index, item) in results.iter().enumerate() {
+        assert_eq!(
+            item.statement.text,
+            sql[item.statement.start..item.statement.end].trim()
+        );
+        let result = item.result.as_ref().unwrap();
+        let saved_query = &entries[entries.len() - 1 - index].query;
+        if index < 2 {
+            assert!(result.auto_limited && result.has_more);
+            assert_eq!(result.row_count, 2);
+            assert_eq!(result.rows, [json!({"n": "1"}), json!({"n": "2"})]);
+            let executed = item.executed_sql.as_ref().unwrap();
+            assert!(executed.starts_with(&format!("{select} LIMIT 3 OFFSET 0")));
+            assert_eq!(saved_query, executed);
+        } else {
+            assert!(!result.auto_limited && !result.has_more);
+            assert_eq!(saved_query, &item.statement.text);
+        }
+    }
+    assert_eq!(results[2].result.as_ref().unwrap().rows.len(), 4);
+    assert_eq!(results[3].result.as_ref().unwrap().rows.len(), 5);
+    let plan = results[4].result.as_ref().unwrap().rows[0]["QUERY PLAN"]
+        .as_str()
+        .unwrap();
+    let plan: serde_json::Value = serde_json::from_str(plan)?;
+    assert_eq!(plan[0]["Plan"]["Actual Rows"], 5);
+
+    let disabled = execute_on_client_observed(
+        &client,
+        &format!("{select}; {select}"),
+        0,
+        None,
+        None,
+        &cache,
+        None,
+    )
+    .await?;
+    assert!(!disabled.auto_limited && !disabled.has_more);
+    assert_eq!(disabled.row_count, 5);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable PostgreSQL fixture in docs/development.md"]
+async fn limited_batch_preserves_atomicity_and_original_error_positions()
+-> Result<(), Box<dyn Error>> {
+    let client = fixture_client().await?;
+    client
+        .batch_execute("CREATE TEMP TABLE batch_limit_rollback (n int)")
+        .await?;
+    let storage = Storage::in_memory()?;
+    let cache = ReflectionCache::default();
+    let notify = |saved: Result<(), CoreError>| saved.unwrap();
+    let history = StatementHistory::new(&storage, "fixture", &notify).collect_batch_results();
+    let sql = "INSERT INTO batch_limit_rollback VALUES (1);\n\
+               SELECT 'ž🙂' FROM generate_series(1, 4);\n\
+               SELECT missing_column FROM batch_limit_rollback;\n\
+               INSERT INTO batch_limit_rollback VALUES (2);";
+    let error = execute_on_client_observed(&client, sql, 0, 2, None, &cache, Some(&history))
+        .await
+        .unwrap_err();
+    assert_eq!(error.pg_info().unwrap().code.as_deref(), Some("42703"));
+    let expected_position = sql[..sql.find("missing_column").unwrap()].chars().count() + 1;
+    assert_eq!(
+        history.batch_error_position(),
+        Some(Some(expected_position))
+    );
+    let results = history.take_batch_results();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[1].result.as_ref().unwrap().row_count, 2);
+    assert!(results[2].result.is_none());
+    assert!(
+        results[2]
+            .statement
+            .text
+            .starts_with("SELECT missing_column")
+    );
+    assert!(
+        results[2]
+            .executed_sql
+            .as_ref()
+            .unwrap()
+            .ends_with("LIMIT 3 OFFSET 0;")
+    );
+    let count: i64 = client
+        .query_one("SELECT count(*) FROM batch_limit_rollback", &[])
+        .await?
+        .get(0);
+    assert_eq!(
+        count, 0,
+        "the failed batch must roll back its earlier insert"
+    );
+
+    let history = StatementHistory::new(&storage, "fixture", &notify).collect_batch_results();
+    let syntax_sql = "SELECT 'ž🙂' FROM generate_series(1, 4);\n\
+                      SELECT * FROM (SELECT 1) a LEFT JOIN (SELECT 2) b;";
+    let syntax_error =
+        execute_on_client_observed(&client, syntax_sql, 0, 2, None, &cache, Some(&history))
+            .await
+            .unwrap_err();
+    assert_eq!(
+        syntax_error.pg_info().unwrap().code.as_deref(),
+        Some("42601")
+    );
+    let failed = history.take_batch_results();
+    assert_eq!(
+        failed.len(),
+        1,
+        "syntax errors abort the batch before any execution"
+    );
+    assert!(failed[0].statement.text.starts_with("SELECT *"));
+    assert_eq!(
+        history.batch_error_position(),
+        Some(Some(syntax_sql.chars().count()))
+    );
+    Ok(())
+}
