@@ -4,6 +4,7 @@ target/
 node_modules/
 .pnpm-store/
 ui/node_modules/
+ui/.svelte-check/
 ui/dist/
 src-tauri/gen/
 *.log

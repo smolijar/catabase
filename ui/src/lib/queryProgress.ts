@@ -1,3 +1,5 @@
+import { formatElapsedDuration } from './status.ts';
+
 export const queryStageLabels = {
   gettingConnection: 'Get database connection',
   startingTransaction: 'Begin transaction',
@@ -31,7 +33,5 @@ export function appendQueryProgress(steps: readonly QueryProgressStep[], step: Q
 }
 
 export function formatProgressTime(ms: number): string {
-  if (ms < 1000) return `${Math.floor(ms)} ms`;
-  if (ms < 10_000) return `${(Math.floor(ms / 10) / 100).toFixed(2)} s`;
-  return `${Math.floor(ms / 1000)} s`;
+  return ms < 1000 ? `${Math.floor(ms)} ms` : formatElapsedDuration(ms, 2);
 }

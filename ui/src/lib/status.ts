@@ -1,11 +1,16 @@
+export function formatElapsedDuration(ms: number, precision: 1 | 2 = 1): string {
+  const durationMs = Number.isFinite(ms) ? Math.max(0, ms) : 0;
+  const hours = Math.floor(durationMs / 3_600_000);
+  const minutes = Math.floor(durationMs / 60_000) % 60;
+  const unitsPerSecond = 10 ** precision;
+  const seconds = Math.floor(durationMs % 60_000 * unitsPerSecond / 1000) / unitsPerSecond;
+  return `${hours ? `${hours}h ` : ''}${hours || minutes ? `${minutes}m ` : ''}${seconds.toFixed(precision)}s`;
+}
+
 export function formatRunningDuration(
   startedAt: number | string | null | undefined,
-  nowMs: number,
-  precision: 'adaptive' | 'tenths' = 'tenths'
+  nowMs: number
 ): string {
   const startMs = typeof startedAt === 'string' ? Date.parse(startedAt) : startedAt;
-  const elapsedMs = startMs == null || !Number.isFinite(startMs) ? 0 : Math.max(0, nowMs - startMs);
-  if (precision === 'tenths') return `${(elapsedMs / 1000).toFixed(1)}s`;
-  if (elapsedMs < 10_000) return `${(Math.floor(elapsedMs / 10) / 100).toFixed(2)}s`;
-  return `${Math.floor(elapsedMs / 1000)}s`;
+  return formatElapsedDuration(startMs == null ? 0 : nowMs - startMs);
 }
