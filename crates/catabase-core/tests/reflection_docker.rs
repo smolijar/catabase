@@ -252,43 +252,6 @@ async fn statement_history_records_manual_transactions_reviewed_edits_and_atomic
 
 #[tokio::test]
 #[ignore = "requires explicit CATABASE_TEST_CONNECTION_STORE pointing at the saved zenbase docker connection"]
-async fn cold_enum_query_fetches_all_rows_exactly_once() -> Result<(), Box<dyn Error>> {
-    let client = connect_client(&docker_fields()?).await?;
-    client
-        .batch_execute(
-            "BEGIN;
-             CREATE TEMP SEQUENCE catabase_enum_execution_probe;
-             CREATE TYPE pg_temp.catabase_enum_probe AS ENUM ('ready');",
-        )
-        .await?;
-    let reflection = ReflectionCache::default();
-    // Wide rows fill the driver's response buffer while it looks up the cold enum.
-    let sql = "SELECT 'ready'::pg_temp.catabase_enum_probe AS status,
-                      repeat('x', 8192) AS payload,
-                      nextval('pg_temp.catabase_enum_execution_probe') AS execution
-               FROM generate_series(1, 128)";
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        execute_on_client_with_reflection(&client, sql, 0, 200, None, &reflection),
-    )
-    .await
-    .expect("query with an uncached enum should finish")?;
-    assert_eq!(result.rows.len(), 128);
-    assert_eq!(result.columns[0].type_name, "catabase_enum_probe");
-    let executions: i64 = client
-        .query_one(
-            "SELECT last_value FROM pg_temp.catabase_enum_execution_probe",
-            &[],
-        )
-        .await?
-        .get(0);
-    assert_eq!(executions, 128, "each row advances the sequence once");
-    client.batch_execute("ROLLBACK").await?;
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires explicit CATABASE_TEST_CONNECTION_STORE pointing at the saved zenbase docker connection"]
 async fn history_records_executed_sql_with_pagination() -> Result<(), Box<dyn Error>> {
     use catabase_core::{CoreError, StatementHistory, Storage, execute_on_client_observed};
 

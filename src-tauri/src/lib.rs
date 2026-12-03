@@ -20,15 +20,15 @@ use catabase_core::{
     ApplyUpdatesResult, BatchStatement, CommandTimings, CommitMode, ConnectionFields,
     ConnectionInput, ConnectionRecord, ConnectionStats, CoreError, DEFAULT_AUTO_LIMIT_ROWS,
     ForeignKeyLookup, ForeignKeyValues, HistoryPage, HistoryStats, HistoryStorageStats, PgClient,
-    PgErrorInfo, PgPool, PooledPgClient, QueryCancellation, QueryResult, ReflectionCache,
-    ResultLimits, RowUpdate, SchemaSnapshot, SchemaTree, Settings, SkippedHistorySnapshot,
-    StatementHistory, StatementKind, StatementRange, Storage, TransactionActivity,
-    TransactionActivityTracker, apply_row_updates_observed as apply_rows,
-    build_connection_url as build_url, checkout_pool_client, classify_statement,
-    connection_stats as load_connection_stats, create_pool, execute_on_client_observed,
-    get_ddl_on_client as load_ddl, lookup_foreign_key_values as lookup_fk_values,
-    parse_connection_url as parse_url, requires_transaction, split_editor_statements,
-    split_statements,
+    PgErrorInfo, PgPool, PooledPgClient, QueryCancellation, QueryResult, QueryStage,
+    ReflectionCache, ResultLimits, RowUpdate, SchemaSnapshot, SchemaTree, Settings,
+    SkippedHistorySnapshot, StatementHistory, StatementKind, StatementObserver, StatementRange,
+    Storage, TransactionActivity, TransactionActivityTracker,
+    apply_row_updates_observed as apply_rows, build_connection_url as build_url,
+    checkout_pool_client, classify_statement, connection_stats as load_connection_stats,
+    create_pool, execute_on_client_observed, get_ddl_on_client as load_ddl,
+    lookup_foreign_key_values as lookup_fk_values, parse_connection_url as parse_url,
+    requires_transaction, split_editor_statements, split_statements,
     sql::{row_change_verb, transaction_activity_scope},
     test_connection as test_pg_connection, validate_transaction_sql,
 };
@@ -530,6 +530,9 @@ async fn execute_query(
     // context with the exact statement once execution begins.
     let _diagnostic_query = diagnostics::track_query(&app, &sql);
     let command_start = Instant::now();
+    let diagnostic_observer =
+        diagnostics::QueryObserver::new(&app).with_progress(&query_token, command_start);
+    diagnostic_observer.progress(QueryStage::GettingConnection);
     let read_only_replay = read_only_replay.unwrap_or(false);
     // Load more and paged exports use an explicit batch size.
     let page_size = if read_only_replay {
@@ -549,7 +552,6 @@ async fn execute_query(
             })
             .await?;
         let notify = |saved| notify_history(&app, saved);
-        let diagnostic_observer = diagnostics::QueryObserver::new(&app);
         let history = StatementHistory::new(&state.storage, &active.id, &notify).with_observer(&diagnostic_observer);
         let history = if capture_batch_results.unwrap_or(false) { history.collect_batch_results() } else { history };
         let result = run_query_with_state(
@@ -610,6 +612,7 @@ async fn execute_query(
     .await;
     state.cancels.lock().await.remove(&query_token);
     outcome.map(|mut execution| {
+        diagnostic_observer.progress(QueryStage::ReturningResults);
         if let Some(command) = execution
             .result
             .timings
@@ -1143,6 +1146,7 @@ async fn begin_transaction_session(
     cancellation: &QueryCancellation,
 ) -> Result<(TxSession, QueryResult), CoreError> {
     let client = cancellation.setup(checkout_pool_client(run.pool)).await?;
+    run.history.progress(QueryStage::StartingTransaction);
     let reflection = Arc::new(ReflectionCache::default());
     let history_id =
         storage.start_history_transaction(if automatic { "auto" } else { "manual" })?;
@@ -1442,6 +1446,7 @@ async fn execute_read_only_replay(
     // contain INSERT/UPDATE/DELETE, which a lexical prefix check cannot detect.
     let result = cancelled
         .run(&client, run.ssl, async {
+            run.history.progress(QueryStage::StartingTransaction);
             let begin = client.batch_execute("BEGIN READ ONLY").await;
             match begin {
                 Ok(()) if cancelled.flag().load(Ordering::Acquire) => Err(CoreError::Cancelled(
@@ -1540,6 +1545,7 @@ async fn execute_transaction_end(
 ) -> Result<(QueryResult, CommitOutcome), CoreError> {
     cancellation
         .run(&session.client, session.ssl, async {
+            history.progress(QueryStage::EndingTransaction);
             // PostgreSQL accepts COMMIT in an aborted transaction and responds
             // with a ROLLBACK tag. The driver exposes only row counts.
             let rolled_back = classify_statement(sql) == StatementKind::TxRollback

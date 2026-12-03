@@ -46,3 +46,18 @@ test('SQL activity takes one line even when its SQL and error span several lines
     '[2026-11-23 16:17:30.824 UTC] [SQL] SELECT\\n  bad() · Failed · missing function\\nCheck argument types · 578 ms · Bookshop');
   assert.match(formatExecutionLog(failed, 'Bookshop'), /SELECT\n  bad\(\)/);
 });
+
+test('copied query progress keeps the last phase and timings on one line', () => {
+  const startedAt = '2026-11-23T16:17:30.824Z';
+  const summary = activitySummary({
+    id: 'query', category: 'query', title: 'Run query', subject: 'Bookshop',
+    startedAt, status: 'cancelled', elapsedMs: 1500, detail: 'SQLSTATE 57014',
+    progress: [
+      { stage: 'gettingConnection', elapsedMs: 0 },
+      { stage: 'preparingSql', elapsedMs: 60 },
+      { stage: 'requestingCancellation', elapsedMs: 1450 }
+    ]
+  });
+  assert.equal(formatActivityLine(startedAt, 'query', summary),
+    '[2026-11-23 16:17:30.824 UTC] [Query] Run query · Bookshop · Cancelled · SQLSTATE 57014 · 1500 ms · +0 ms Get database connection → +60 ms Prepare SQL and resolve result types → +1.45 s Request cancellation');
+});

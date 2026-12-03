@@ -16,6 +16,7 @@
   const filters = [
     { value: 'all', label: 'All activity' },
     { value: 'sql', label: 'SQL' },
+    { value: 'query', label: 'Query progress' },
     { value: 'clipboard', label: 'Clipboard' },
     { value: 'connection', label: 'Connections' },
     { value: 'schema', label: 'Schema' }
@@ -180,7 +181,7 @@
             >[{activityCategoryLabels[item.category]}]</button>{' '}<span
               class="activity-summary"
               class:error-text={item.category === 'sql' ? item.entry.isError : item.event.status === 'failed'}
-              class:interrupted={item.category !== 'sql' && item.event.status === 'interrupted'}
+              class:interrupted={item.category !== 'sql' && (item.event.status === 'interrupted' || item.event.status === 'cancelled')}
               title={summary}
             >{summary}</span>
           </li>
@@ -209,6 +210,7 @@
   .log-actions button:hover:not(:disabled), .activity-category:hover { background: transparent; text-decoration: underline; }
   .activity-category { font-weight: 600; white-space: nowrap; }
   [data-category='sql'] .activity-category { color: var(--info); }
+  [data-category='query'] .activity-category { color: var(--syn-function); }
   [data-category='clipboard'] .activity-category { color: var(--conn-violet); }
   [data-category='connection'] .activity-category { color: var(--ok); }
   [data-category='schema'] .activity-category { color: var(--warn); }

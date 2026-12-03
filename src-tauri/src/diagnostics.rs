@@ -6,14 +6,15 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
+use catabase_core::QueryStage;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use super::{AppError, CoreError};
 
@@ -232,6 +233,15 @@ pub(super) struct QueryTracking(Option<Arc<Diagnostics>>, DateTime<Utc>);
 pub(super) struct QueryObserver {
     app: AppHandle,
     tracking: Mutex<Option<QueryTracking>>,
+    progress: Option<(String, Instant)>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QueryProgress<'a> {
+    query_token: &'a str,
+    stage: QueryStage,
+    elapsed_ms: f64,
 }
 
 impl QueryObserver {
@@ -239,11 +249,30 @@ impl QueryObserver {
         Self {
             app: app.clone(),
             tracking: Mutex::new(None),
+            progress: None,
         }
+    }
+
+    pub(super) fn with_progress(mut self, query_token: &str, started_at: Instant) -> Self {
+        self.progress = Some((query_token.to_owned(), started_at));
+        self
     }
 }
 
 impl catabase_core::StatementObserver for QueryObserver {
+    fn progress(&self, stage: QueryStage) {
+        if let Some((query_token, started_at)) = &self.progress {
+            let _ = self.app.emit(
+                "query-progress",
+                QueryProgress {
+                    query_token,
+                    stage,
+                    elapsed_ms: started_at.elapsed().as_secs_f64() * 1000.0,
+                },
+            );
+        }
+    }
+
     fn started(&self, sql: &str) {
         if let Ok(mut tracking) = self.tracking.lock() {
             tracking.take();

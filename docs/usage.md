@@ -147,6 +147,8 @@ Use the copy menu in History or expand **Executed SQL** under a result to copy a
 
 **Activity** in the workspace navigation shows the latest 50 SQL entries alongside recent clipboard writes, connection checks and schema loads. The newest entries appear at the bottom. Scroll up to review earlier entries and use the filter below the log to choose a category. Select and copy the text for one line per entry, or use **Copy log** to copy the visible activity. Use **Clear log** to start a fresh Activity view for all categories. Earlier SQL and saved results remain available in **History**. Select an entry’s category label for its actions. Clipboard entries record the operation and its outcome. Catabase keeps the most recent 200 app activity entries on this device.
 
+The Results pane shows a live progress log for running queries and page loads. It includes the time spent on each step, from preparing SQL and resolving result types through fetching rows and saving History. In **Activity**, choose **Query progress** to review or copy the recorded steps for each execution, including interrupted runs after an app restart.
+
 New entries show the SQL sent to PostgreSQL, including any automatic `LIMIT` and `OFFSET` clauses. Earlier entries keep the SQL recorded at the time.
 
 Result snapshots have a default cap of 256 KiB per result. Change the cap under **Settings → Result limits**, or use 0 to save execution details only. Results above the cap keep their SQL, duration and row count. While an oversized result is open, **Save anyway** saves that snapshot to its existing History entry. Exact repeated SQL and identical response snapshots share storage while each execution remains visible with its own timestamp and timing information.

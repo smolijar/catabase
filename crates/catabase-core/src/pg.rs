@@ -18,7 +18,7 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use uuid::Uuid;
 
 use crate::{
-    ConnectionFields, CoreError, ReflectionCache, RowKey, StatementObserver,
+    ConnectionFields, CoreError, QueryStage, ReflectionCache, RowKey, StatementObserver,
     row_keys::load_row_keys, sql::auto_limit_sql,
 };
 
@@ -345,9 +345,11 @@ pub async fn execute_on_client_observed(
             limited_sql.as_ref().and(page_size),
             cancelled,
             reflection,
+            observer,
         )
         .await;
         if let Some(observer) = observer {
+            observer.progress(QueryStage::SavingHistory);
             observer.finished(exec_sql, result.as_ref(), start.elapsed().as_millis());
         }
         result
@@ -364,19 +366,28 @@ async fn execute_reflected(
     applied_limit: Option<usize>,
     cancelled: Option<&AtomicBool>,
     reflection: &ReflectionCache,
+    observer: Option<&dyn StatementObserver>,
 ) -> Result<QueryResult, CoreError> {
     check_query_cancelled(cancelled)?;
     let start = Instant::now();
+    let progress = |stage| {
+        if let Some(observer) = observer {
+            observer.progress(stage);
+        }
+    };
 
     // Resolve result types before streaming rows. In tokio-postgres's combined
     // query_typed path, pending rows can block the lookup of a custom type.
+    progress(QueryStage::PreparingSql);
     let statement = client.prepare(exec_sql).await?;
     let mut columns = column_metadata(statement.columns());
     let prepared_at = Instant::now();
     check_query_cancelled(cancelled)?;
+    progress(QueryStage::LoadingMetadata);
     let enrichment = reflection.enrich(client, &mut columns, cancelled).await?;
     check_query_cancelled(cancelled)?;
     let enriched_at = Instant::now();
+    progress(QueryStage::ExecutingSql);
     let stream = client
         .query_raw(&statement, std::iter::empty::<&str>())
         .await?;
@@ -395,6 +406,7 @@ async fn execute_reflected(
         rows.truncate(limit);
     }
 
+    progress(QueryStage::DecodingRows);
     let rows = rows.iter().map(row_to_json).collect::<Vec<_>>();
     let decoded_at = Instant::now();
     let total_ms = decoded_at.duration_since(start).as_secs_f64() * 1000.0;
@@ -797,6 +809,7 @@ async fn execute_simple(
     let mut statement_start = start;
     if let Some(observer) = observer {
         observer.started(&statements[0].text);
+        observer.progress(QueryStage::ExecutingBatch);
     }
     let messages = client.simple_query_raw(sql).await?;
     let mut messages = std::pin::pin!(messages);

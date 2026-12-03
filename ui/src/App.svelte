@@ -10,6 +10,7 @@
   import ConnectionCard from './components/ConnectionCard.svelte';
   import ConnectionEditor from './components/ConnectionEditor.svelte';
   import ConnectionPill from './components/ConnectionPill.svelte';
+  import QueryProgressLog from './components/QueryProgressLog.svelte';
   import ResultsGrid from './components/ResultsGrid.svelte';
   import ResultDetails from './components/ResultDetails.svelte';
   import ResultExportDialog from './components/ResultExportDialog.svelte';
@@ -53,7 +54,8 @@
   import { createExportEncoder, exportFormats, exportQueryPages, isExportFormat, serializeRows } from './lib/export';
   import type { ExportFormat, ExportOptions, ResultExportProgress } from './lib/export';
   import { api, errorMessage } from './lib/ipc';
-  import { startActivity } from './lib/activity';
+  import { recordQueryActivity, startActivity } from './lib/activity';
+  import type { ActivityCompletion } from './lib/activity';
   import { formatExecutionLog } from './lib/executionLog';
   import { AUTO_UPDATE_CHECK_KEY, createUpdateChecker, initialUpdateState, updateInstallBlock } from './lib/appUpdates';
   import type { UpdateProgress } from './lib/appUpdates';
@@ -64,6 +66,8 @@
   import { editorSearchShortcut, runInNewTabModifier, tabCloseShortcut, tabNavigationShortcut, workspaceSearchShortcut } from './lib/editorSearch';
   import { DEFAULT_EDITOR_FONT_SIZE, EDITOR_FONT_STORAGE_KEY, fontSizeShortcut, resizeEditorFont, restoreEditorFontSize } from './lib/editorFont';
   import type { QueryTimingDetails } from './lib/queryTiming';
+  import { appendQueryProgress, isQueryProgressStep } from './lib/queryProgress';
+  import type { QueryProgressStep, QueryProgressUpdate } from './lib/queryProgress';
   import { createConnectionTester } from './lib/connectionTest';
   import { createConnectionHealthcheck, createWindowFocusTracker } from './lib/connectionHealthcheck';
   import type { ConnectionTestState } from './lib/connectionTest';
@@ -123,7 +127,16 @@
     getSnapshot: () => { tabId: string; sql: string; viewState: WorkspaceTab['viewState'] };
   };
   type SchemaGroup = { name: string; items: SchemaItem[] };
-  type Operation = { token: string; tabId: string; resultId: string | null; connectionId: string; kind: 'query' | 'load' | 'export' | 'apply' | 'explain'; startedAt: number; cancelling: boolean };
+  type Operation = {
+    token: string;
+    tabId: string;
+    resultId: string | null;
+    connectionId: string;
+    kind: 'query' | 'load' | 'export' | 'apply' | 'explain';
+    startedAt: number;
+    cancelling: boolean;
+    progress?: { steps: readonly QueryProgressStep[]; finish: ReturnType<typeof startActivity> };
+  };
   type ExportSource = NonNullable<ReturnType<ResultsGrid['captureExport']>> & {
     tabId: string;
     resultId: string;
@@ -457,6 +470,7 @@
     });
     workspaceWidth = workspaceElement.getBoundingClientRect().width;
     layoutObserver.observe(workspaceElement);
+    void registerQueryProgressEvents();
     bootstrapTask = bootstrap();
     void registerNativeLifecycle();
     void registerHistoryEvents();
@@ -627,6 +641,21 @@
       const unlisten = await listen<ExplainProgress>('explain-progress', event => explainWorkflow.progress(event.payload));
       if (mounted) nativeCleanup.push(unlisten); else unlisten();
     } catch (error) { explainEventsError = errorMessage(error); }
+  }
+
+  async function registerQueryProgressEvents() {
+    if (!isTauri()) return;
+    try {
+      const unlisten = await listen<QueryProgressUpdate>('query-progress', ({ payload }) => {
+        if (mounted && isQueryProgressStep(payload) && typeof payload.queryToken === 'string') {
+          const { queryToken, stage, elapsedMs } = payload;
+          updateQueryProgress(queryToken, { stage, elapsedMs });
+        }
+      });
+      if (mounted) nativeCleanup.push(unlisten); else unlisten();
+    } catch (error) {
+      console.warn('Could not subscribe to query progress', error);
+    }
   }
 
   async function registerHistoryEvents() {
@@ -1384,13 +1413,30 @@
   }
 
   function beginOperation(kind: Operation['kind'], connectionId: string): Operation {
-    const next = { token: crypto.randomUUID(), tabId: activeTab, resultId: selectedResult?.id ?? null, connectionId, kind, startedAt: Date.now(), cancelling: false };
+    const next: Operation = { token: crypto.randomUUID(), tabId: activeTab, resultId: selectedResult?.id ?? null, connectionId, kind, startedAt: Date.now(), cancelling: false };
+    if (kind === 'query' || kind === 'load') {
+      const initialStep: QueryProgressStep = { stage: 'gettingConnection', elapsedMs: 0 };
+      const finish = startActivity('query', kind === 'load' ? 'Load more rows' : 'Run query', connectionLabels[connectionId], next.token);
+      next.progress = { steps: [initialStep], finish };
+      recordQueryActivity(next.token, initialStep);
+    }
     operation = next;
     nowMs = next.startedAt;
     return next;
   }
 
-  function finishOperation(op: Operation) {
+  function updateQueryProgress(token: string, step: QueryProgressStep) {
+    recordQueryActivity(token, step);
+    const op = operation;
+    if (!op?.progress || op.token !== token) return;
+    const steps = appendQueryProgress(op.progress.steps, step);
+    if (steps === op.progress.steps) return;
+    op.progress.steps = steps;
+    operation = op;
+  }
+
+  function finishOperation(op: Operation, completion: ActivityCompletion = 'completed', errorCode?: string) {
+    op.progress?.finish(completion, errorCode && /^[A-Z0-9]{5}$/.test(errorCode) ? `SQLSTATE ${errorCode}` : undefined);
     if (operation?.token !== op.token) return;
     operation = null;
     void refreshHistory();
@@ -1604,6 +1650,8 @@
     if (!connectionId) return;
     const timingStart = performance.now();
     const op = beginOperation('query', connectionId);
+    let completion: ActivityCompletion = 'completed';
+    let errorCode: string | undefined;
     const context = liveResultContext(target, connectionId);
     let pendingId: string | null = null;
     if (append) {
@@ -1634,8 +1682,10 @@
         client: { targetMs, invokeMs: invokeEnd - invokeStart, uiMs: uiEnd - invokeEnd, totalMs: targetMs + uiEnd - timingStart }
       });
     } catch (error) {
-      if (!isCurrentOperation(op)) return;
       const { statements, ...normalized } = normalizeAppError(error);
+      errorCode = normalized.code ?? undefined;
+      completion = errorCode === '57014' ? 'cancelled' : 'failed';
+      if (!isCurrentOperation(op)) return;
       const incoming = statements?.length ? batchResultTabs(context, statements, normalized.code === '57014' ? null : normalized) : [];
       if (normalized.code === '57014') {
         if (incoming.length) showQueryResults(tabId, incoming, append, pendingId);
@@ -1659,7 +1709,7 @@
         }
       }
     } finally {
-      finishOperation(op);
+      finishOperation(op, completion, errorCode);
     }
   }
 
@@ -1670,6 +1720,7 @@
     if (op.kind === 'export') { cancelResultExport(); return; }
     op.cancelling = true;
     operation = op;
+    if (op.progress) updateQueryProgress(op.token, { stage: 'requestingCancellation', elapsedMs: Math.max(0, Date.now() - op.startedAt) });
     try {
       await api.cancelQuery(op.token);
     } catch (error) {
@@ -1682,6 +1733,8 @@
     if (pendingChanges.length) { flash('Apply or discard staged edits before loading more rows.'); return; }
     const session = { ...resultSession, data: result };
     const op = beginOperation('load', tabConnectionId);
+    let completion: ActivityCompletion = 'completed';
+    let errorCode: string | undefined;
     setStatus('');
     try {
       const invokeStart = performance.now();
@@ -1710,9 +1763,12 @@
         client: { targetMs: 0, invokeMs: invokeEnd - invokeStart, uiMs: uiEnd - invokeEnd, totalMs: uiEnd - invokeStart }
       };
     } catch (error) {
-      if (isCurrentOperation(op)) flash(normalizeAppError(error).code === '57014' ? 'Loading cancelled.' : `Load more failed: ${errorMessage(error)}`, normalizeAppError(error).code !== '57014');
+      const failure = normalizeAppError(error);
+      errorCode = failure.code ?? undefined;
+      completion = errorCode === '57014' ? 'cancelled' : 'failed';
+      if (isCurrentOperation(op)) flash(completion === 'cancelled' ? 'Loading cancelled.' : `Load more failed: ${failure.message}`, completion === 'failed');
     } finally {
-      finishOperation(op);
+      finishOperation(op, completion, errorCode);
     }
   }
 
@@ -3101,6 +3157,9 @@
               </div>
             {/snippet}
             {#snippet notices()}
+              {#if resultOperation?.progress && nowMs - resultOperation.startedAt >= 250}
+                <QueryProgressLog steps={resultOperation.progress.steps} elapsedMs={nowMs - resultOperation.startedAt} />
+              {/if}
               {#if editMode && !queryError}
                 <div class="edit-bar">
                   {pendingChanges.length} pending {pendingChanges.length === 1 ? 'change' : 'changes'}.

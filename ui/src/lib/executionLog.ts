@@ -1,14 +1,16 @@
 import type { ActivityEvent, ActivityStatus } from './activity';
+import { formatProgressTime, queryStageLabels } from './queryProgress.ts';
 import type { HistoryEntry } from './types';
 
 export const activityStatusLabels: Record<ActivityStatus, string> = {
   running: 'Running',
   completed: 'Completed',
   failed: 'Failed',
+  cancelled: 'Cancelled',
   interrupted: 'Interrupted'
 };
 
-export const activityCategoryLabels = { sql: 'SQL', clipboard: 'Clipboard', connection: 'Connection', schema: 'Schema' };
+export const activityCategoryLabels = { sql: 'SQL', query: 'Query', clipboard: 'Clipboard', connection: 'Connection', schema: 'Schema' };
 
 export function logTimestamp(timestamp: string): string {
   const date = new Date(timestamp);
@@ -51,9 +53,10 @@ export function executionSummary(entry: HistoryEntry, connection: string): strin
 }
 
 export function activitySummary(event: ActivityEvent): string {
+  const progress = event.progress?.map(step => `+${formatProgressTime(step.elapsedMs)} ${queryStageLabels[step.stage]}`).join(' → ');
   return summarize([
     event.title, event.subject, activityStatusLabels[event.status], event.detail,
-    event.elapsedMs == null ? undefined : `${event.elapsedMs} ms`
+    event.elapsedMs == null ? undefined : `${event.elapsedMs} ms`, progress
   ]);
 }
 

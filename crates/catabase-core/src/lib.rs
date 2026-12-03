@@ -1,6 +1,8 @@
 mod cancellation;
 mod history;
-pub use history::{BatchStatement, SkippedHistorySnapshot, StatementHistory, StatementObserver};
+pub use history::{
+    BatchStatement, QueryStage, SkippedHistorySnapshot, StatementHistory, StatementObserver,
+};
 pub mod conn_url;
 pub mod error;
 mod explain;

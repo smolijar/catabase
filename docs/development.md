@@ -69,7 +69,24 @@ python3 scripts/check-release-version.py
 python3 -B -m unittest discover -s scripts/tests
 ```
 
-These match the automated checks. The standard Cargo suite runs without PostgreSQL. Live integration tests are ignored by default.
+These checks run without PostgreSQL. Live integration tests are ignored by default.
+
+### PostgreSQL query regression
+
+CI checks that a statement returning wide rows with an uncached enum finishes, executes once and reports its progress. To run the same check locally, start a disposable database and wait for PostgreSQL to accept connections.
+
+```sh
+docker run --rm --publish 127.0.0.1:55432:5432 \
+  --env POSTGRES_DB=catabase_test --env POSTGRES_USER=catabase_test \
+  --env POSTGRES_PASSWORD=catabase_test postgres:17-alpine
+```
+
+In another terminal, run the regression against that instance.
+
+```sh
+CATABASE_TEST_POSTGRES_PORT=55432 \
+  cargo test --locked -p catabase-core --test query_regression -- --ignored
+```
 
 ### Opt-in integration tests
 

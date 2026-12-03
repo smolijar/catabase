@@ -28,9 +28,26 @@ pub struct SkippedHistorySnapshot {
     pub limit_kib: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QueryStage {
+    GettingConnection,
+    StartingTransaction,
+    EndingTransaction,
+    PreparingSql,
+    LoadingMetadata,
+    ExecutingSql,
+    DecodingRows,
+    SavingHistory,
+    ExecutingBatch,
+    ReturningResults,
+}
+
 pub trait StatementObserver: Send + Sync {
     fn started(&self, sql: &str);
     fn finished(&self, sql: &str, result: Result<&QueryResult, &CoreError>, duration_ms: u128);
+
+    fn progress(&self, _stage: QueryStage) {}
 
     fn batch_result(&self, statement: &StatementRange, result: &mut QueryResult) {
         self.finished(&statement.text, Ok(result), result.duration_ms);
@@ -218,6 +235,12 @@ impl<'a> StatementHistory<'a> {
 }
 
 impl StatementObserver for StatementHistory<'_> {
+    fn progress(&self, stage: QueryStage) {
+        if let Some(observer) = self.observer {
+            observer.progress(stage);
+        }
+    }
+
     fn started(&self, sql: &str) {
         let pending = PendingStatement {
             sql: sql.to_owned(),
