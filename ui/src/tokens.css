@@ -1,5 +1,6 @@
 /* catabase design system — Tuxedo / Snow. Keep semantic state separate from connection identity. */
-:root, [data-theme='tuxedo'] {
+:root, [data-theme='tuxedo'],
+:where(:root[data-theme='snow'] .app-shell :is(.toolbar, .icon-strip)) {
   color-scheme: dark;
   --surface-0: #0b0c0e; --surface-1: #111215; --surface-2: #191a1f; --surface-3: #23252b;
   --line: #24262c; --line-strong: #62666f;
@@ -38,6 +39,17 @@
   --conn-violet: #6b42c2; --conn-violet-soft: #ece6fb;
   --shadow-pop: 0 0 0 1px #d9d7d0, 0 8px 24px #16171a1f;
   --backdrop: #16171a44;
+}
+:root[data-theme='snow'] .app-shell :is(.toolbar, .icon-strip) {
+  color: var(--ink);
+  --surface-0: #1d2025; --surface-1: #2b2e34; --surface-2: #343840; --surface-3: #3d424b;
+  --line: #3d4149; --line-strong: #7a7f89;
+  --ink-muted: #bdc0c8; --ink-faint: #aaafb8;
+  --conn-none-soft: #423128;
+}
+:root[data-theme='snow'] .app-shell :is(.sidebar, .workspace > .pane-resizer, .tabbar, .results-pane, .results-resizer, .status-bar) {
+  --surface-0: #e8e7e2; --surface-1: #f2f1ed; --surface-2: #f8f7f4; --surface-3: #e1dfd9;
+  --line: #dcdad4;
 }
 [data-conn='none'] { --accent: var(--conn-none); --accent-soft: var(--conn-none-soft); --focus: var(--conn-none-focus); }
 [data-conn='red'] { --accent: var(--conn-red); --accent-soft: var(--conn-red-soft); --focus: var(--conn-red); }

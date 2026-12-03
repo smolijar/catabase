@@ -2768,7 +2768,7 @@
 <svelte:document on:contextmenu={(event) => event.preventDefault()} on:selectstart={preventWorkspaceSelection} />
 
 <main class="app-shell" class:native-titlebar={nativeTitlebar} inert={closingWorkspace || Boolean(tabCloseTask) || queryPreparing || Boolean(connectionMutation)} aria-busy={Boolean(tabCloseTask) || queryPreparing || Boolean(connectionMutation)}>
-  <header class="toolbar" data-tauri-drag-region={nativeTitlebar ? 'deep' : undefined}>
+  <header class="toolbar" data-conn={connectionAppearance.color} data-tauri-drag-region={nativeTitlebar ? 'deep' : undefined}>
     <div class="toolbar-start">
       <div class="brand" aria-label="catabase">
         <Cat mood={operation?.kind === 'query' ? 'prompt' : activeConnection ? 'awake' : 'asleep'} animate={operation?.kind === 'query'} />
@@ -2799,7 +2799,7 @@
   </header>
 
   <section bind:this={workspaceElement} class="workspace" class:sidebar-open={sidebarOpen} class:resizing-sidebar={resizingSidebar} style={`--sidebar-width: ${visibleSidebarWidth}px`}>
-    <aside class="icon-strip" aria-label="Workspace navigation">
+    <aside class="icon-strip" data-conn={connectionAppearance.color} aria-label="Workspace navigation">
       <button
         class:active={sidebar === 'connections' && sidebarOpen}
         aria-label="Connections"
