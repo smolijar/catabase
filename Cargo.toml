@@ -10,7 +10,7 @@ license = "MIT"
 [workspace.dependencies]
 chrono = { version = "0.4", features = ["serde"] }
 deadpool-postgres = "0.14"
-fallible-iterator = "0.2"
+fallible-iterator = "0.3"
 futures-util = "0.3"
 keyring = "4"
 percent-encoding = "2"
