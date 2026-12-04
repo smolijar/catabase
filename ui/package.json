@@ -15,7 +15,7 @@
     "@tauri-apps/api": "^2.12.5",
     "@tauri-apps/plugin-clipboard-manager": "^2.3.3",
     "@tauri-apps/plugin-dialog": "^2.7.3",
-    "dompurify": "^3.4.17",
+    "dompurify": "^3.5.0",
     "marked": "^18.2.0",
     "monaco-editor": "^0.52.0",
     "monaco-vim": "0.4.4",
