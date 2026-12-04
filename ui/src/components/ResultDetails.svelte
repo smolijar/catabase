@@ -1,5 +1,7 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
+  import ResultRowCount from './ResultRowCount.svelte';
+  import type { ResultCountAction } from './ResultRowCount.svelte';
   import SqlPreview from './SqlPreview.svelte';
   import type { QueryResult } from '../lib/types';
   import type { ResultSession } from '../lib/workspace';
@@ -9,8 +11,11 @@
   export let executedAtLabel: string;
   export let durationMs: number | undefined;
   export let outcome = '';
+  export let countAction: ResultCountAction | undefined = undefined;
+  export let totalRows: bigint | undefined = undefined;
   export let themeKey: string;
   export let onCopyLog: (ids: number[]) => void;
+  $: loadedRows = result?.rowCount ?? context.rowCount;
 </script>
 
 <div class="result-details">
@@ -19,10 +24,10 @@
     <dl>
       <div><dt>Connection</dt><dd>{context.connectionName}</dd></div>
       <div><dt>Executed</dt><dd><time datetime={context.executedAt} title={context.executedAt}>{executedAtLabel}</time></dd></div>
-      {#if result}
-        <div><dt>Rows</dt><dd>{result.rowCount.toLocaleString()}{result.hasMore ? ' loaded · more available' : ''}</dd></div>
-        <div><dt>Columns</dt><dd>{result.columns.length.toLocaleString()}</dd></div>
+      {#if loadedRows !== undefined}
+        <div><dt>Rows</dt><dd><ResultRowCount {loadedRows} hasMore={result?.hasMore ?? false} {totalRows} {countAction} /></dd></div>
       {/if}
+      {#if result}<div><dt>Columns</dt><dd>{result.columns.length.toLocaleString()}</dd></div>{/if}
       {#if durationMs !== undefined}<div><dt>Duration</dt><dd>{durationMs.toLocaleString()} ms</dd></div>{/if}
       {#if outcome}<div><dt>Outcome</dt><dd>{outcome}</dd></div>{/if}
       {#if context.snapshot}<div><dt>Source</dt><dd>Query history · read only</dd></div>{/if}

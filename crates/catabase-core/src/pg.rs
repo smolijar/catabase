@@ -151,6 +151,8 @@ pub struct SchemaItem {
     pub kind: String,
     #[serde(default)]
     pub table_oid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_in_search_path: Option<bool>,
     pub columns: Vec<SchemaColumn>,
     #[serde(default)]
     pub row_keys: Vec<RowKey>,
@@ -509,7 +511,8 @@ pub async fn introspect_schema_on_client(client: &PgClient) -> Result<SchemaTree
                       AND pk.contype = 'p'
                       AND a.attnum = ANY(pk.conkey)
                 ) AS primary_key,
-                c.oid AS table_oid, a.attnum AS column_id, a.atttypid AS type_oid
+                c.oid AS table_oid, a.attnum AS column_id, a.atttypid AS type_oid,
+                pg_catalog.pg_table_is_visible(c.oid) AS visible_in_search_path
              FROM pg_class c
              JOIN pg_namespace n ON n.oid = c.relnamespace
              JOIN pg_attribute a ON a.attrelid = c.oid
@@ -548,6 +551,7 @@ pub async fn introspect_schema_on_client(client: &PgClient) -> Result<SchemaTree
                 name,
                 kind,
                 table_oid: row.get(8),
+                visible_in_search_path: row.get(11),
                 columns: vec![column],
                 row_keys: Vec::new(),
                 foreign_keys: Vec::new(),

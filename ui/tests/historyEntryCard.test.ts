@@ -40,6 +40,16 @@ test('Open is available for successful snapshots and SQL-only executions', () =>
   }
 });
 
+test('standalone and grouped cards show the saved total beside the loaded count', () => {
+  const totalRows = '9007199254740993';
+  for (const grouped of [false, true]) {
+    const html = renderCard({ rowCount: 200, totalRows, isError: false, hasResult: false }, grouped);
+    assert.match(html, /200 loaded · /);
+    assert.ok(html.includes(`${BigInt(totalRows).toLocaleString()} total`));
+    assert.doesNotMatch(html, /Get total/);
+  }
+});
+
 test('only skipped snapshots with a live result offer Save anyway', () => {
   const skipped = { isError: false, hasResult: false, skippedSnapshotLimitKib: 256 };
   for (const grouped of [false, true]) {

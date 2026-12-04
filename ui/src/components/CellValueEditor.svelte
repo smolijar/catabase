@@ -1,4 +1,5 @@
 <script lang="ts">
+  import JsonValueEditor from './JsonValueEditor.svelte';
   import { literalTextAttributes } from '../lib/textInput';
   import { cellKind } from '../lib/resultsGrid';
   import type { ColumnMeta } from '../lib/types';
@@ -10,10 +11,21 @@
   export let pickerOnly = false;
   export let disabled = false;
   export let error = '';
+  export let cellId = '';
   export let onChange: (value: string) => void = () => {};
   export let onEditValue: () => void = () => {};
+  let input: HTMLInputElement | HTMLTextAreaElement | undefined;
+  let jsonEditor: JsonValueEditor | undefined;
   $: kind = cellKind(column);
   $: valueLabel = useDefault ? 'DEFAULT' : isNull ? 'NULL' : draft || 'empty string';
+
+  export function focusInput() {
+    if (disabled) return false;
+    if (jsonEditor) return jsonEditor.focusInput();
+    if (!input) return false;
+    input.focus();
+    return true;
+  }
 </script>
 
 {#if pickerOnly}
@@ -24,12 +36,17 @@
 {:else if kind === 'boolean'}
   <div class="value-mode">Value</div>
   <div class="boolean-options" role="group" aria-label="Boolean value">
-    <label class:chosen={draft === 'true'}><input type="radio" name="cell-boolean" checked={draft === 'true'} {disabled} on:change={() => onChange('true')} /> true</label>
+    <label class:chosen={draft === 'true'}><input bind:this={input} type="radio" name="cell-boolean" checked={draft === 'true'} {disabled} on:change={() => onChange('true')} /> true</label>
     <label class:chosen={draft === 'false'}><input type="radio" name="cell-boolean" checked={draft === 'false'} {disabled} on:change={() => onChange('false')} /> false</label>
   </div>
+{:else if kind === 'json'}
+  <div class="value-mode">Value</div>
+  {#key cellId}
+    <JsonValueEditor bind:this={jsonEditor} label={`New value for ${column.name}`} {draft} {disabled} invalid={Boolean(error)} {onChange} />
+  {/key}
 {:else}
   <div class="value-mode">Value</div>
-  <textarea {...literalTextAttributes} aria-label={`New value for ${column.name}`} aria-invalid={Boolean(error)} placeholder={kind === 'array' ? '{"one","two",NULL}' : undefined} value={draft} {disabled} inputmode={kind === 'integer' || kind === 'numeric' ? 'decimal' : 'text'}
+  <textarea {...literalTextAttributes} bind:this={input} aria-label={`New value for ${column.name}`} aria-invalid={Boolean(error)} placeholder={kind === 'array' ? '{"one","two",NULL}' : undefined} value={draft} {disabled} inputmode={kind === 'integer' || kind === 'numeric' ? 'decimal' : 'text'}
     on:input={(event) => { if (!(event instanceof InputEvent && event.isComposing)) onChange(event.currentTarget.value); }}
     on:compositionend={(event) => onChange(event.currentTarget.value)}></textarea>
 {/if}

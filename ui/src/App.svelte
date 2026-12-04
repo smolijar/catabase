@@ -10,6 +10,7 @@
   import ConnectionCard from './components/ConnectionCard.svelte';
   import ConnectionEditor from './components/ConnectionEditor.svelte';
   import ConnectionPill from './components/ConnectionPill.svelte';
+  import ConnectionReviewSummary from './components/ConnectionReviewSummary.svelte';
   import QueryProgressLog from './components/QueryProgressLog.svelte';
   import ResultsGrid from './components/ResultsGrid.svelte';
   import ResultDetails from './components/ResultDetails.svelte';
@@ -37,6 +38,7 @@
   import Icon from './components/Icon.svelte';
   import SqlEditor from './components/SqlEditor.svelte';
   import SqlPreview from './components/SqlPreview.svelte';
+  import StatementPreviews from './components/StatementPreviews.svelte';
   import Switch from './components/Switch.svelte';
   import PaneResizer from './components/PaneResizer.svelte';
   import QueryTab from './components/QueryTab.svelte';
@@ -132,7 +134,7 @@
     tabId: string;
     resultId: string | null;
     connectionId: string;
-    kind: 'query' | 'load' | 'export' | 'apply' | 'explain';
+    kind: 'query' | 'load' | 'count' | 'export' | 'apply' | 'explain';
     startedAt: number;
     cancelling: boolean;
     replacesResults?: boolean;
@@ -145,7 +147,7 @@
     queryBlockedReason: string;
   };
   type ExportWork = { controller: AbortController; queryToken: string | null; finishing: boolean };
-  const operationLabels = { query: 'Running', load: 'Loading rows', export: 'Exporting', apply: 'Applying edits', explain: 'Explaining' };
+  const operationLabels = { query: 'Running', load: 'Loading rows', count: 'Counting rows', export: 'Exporting', apply: 'Applying edits', explain: 'Explaining' };
 
   export let onWorkspaceReady: () => void = () => {};
 
@@ -192,6 +194,7 @@
   let resultsPane: HTMLElement;
   let resultsGrid: ResultsGrid | undefined;
   let copyFormat: ExportFormat = 'tsv';
+  let countReview: { tabId: string; resultId: string; connection: ConnectionRecord; sql: string; historyEntryId?: number } | null = null;
   let exportSource: ExportSource | null = null;
   let exportProgress: ResultExportProgress | null = null;
   let exportWork: ExportWork | null = null;
@@ -376,7 +379,7 @@
   $: showAppendRun = appendRunModifier && !running && tabKind === 'query';
   $: updateBlocked = updateInstallBlock({
     ready: workspaceLoaded,
-    busy: Boolean(operation || connectionMutation || queryPreparing || showConnectionModal || schemaLoading || showUpdatePreview || explainSession || explainOpening || discardRunConfirmation || tabCloseTask || closingWorkspace || exportSource),
+    busy: Boolean(operation || connectionMutation || queryPreparing || showConnectionModal || schemaLoading || showUpdatePreview || explainSession || explainOpening || discardRunConfirmation || tabCloseTask || closingWorkspace || exportSource || countReview),
     transactionKnown: txStatusKnown,
     transactionActive: txStatus.active,
     stagedEdits: tabs.flatMap(tab => tab.results).reduce((count, item) => count + item.pendingChanges.length, 0),
@@ -430,6 +433,15 @@
   $: loadMoreBlockedReason = result?.autoLimited && result.hasMore && resultUsable
     ? resultSession?.fromBatch ? batchPagingNote : txStatus.active ? 'Commit or roll back to load more' : pendingChanges.length ? 'Apply or discard edits to load more' : ''
     : '';
+  $: countBlockedReason = !resultUsable ? 'Run the query on its original connection to count rows.'
+    : resultContext?.fromBatch && !resultContext.batchStatementsReplayable ? 'Run this statement on its own to count rows.'
+    : txStatus.active ? 'Commit or roll back to count rows.'
+    : operation || connectionMutation || queryPreparing || closingWorkspace ? 'Wait for the current operation to finish.'
+    : '';
+  $: countAction = result?.autoLimited && result.hasMore && !historyContext ? {
+    counting: resultOperation?.kind === 'count',
+    blockedReason: countBlockedReason, onGetTotal: openResultCount
+  } : undefined;
   $: offlineSchemaConnection = !liveConnectionId && sidebarOpen && sidebar === 'schema'
     ? resumeConnection(connections, tabConnectionId, connectionScope === 'global' ? globalConnectionId ?? lastConnectionId : lastConnectionId, focusedConnectionLocked)
     : null;
@@ -499,7 +511,7 @@
       connectionId: activeConnection?.id ?? null,
       state: activeConnection ? connectionTests[activeConnection.id] ?? null : null,
       ready: mounted && workspaceLoaded && !closingWorkspace,
-      busy: Boolean(operation || connectionMutation || queryPreparing || showConnectionModal || explainSession || explainOpening || schemaLoading || editMode || discardRunConfirmation || tabCloseTask),
+      busy: Boolean(operation || connectionMutation || queryPreparing || showConnectionModal || explainSession || explainOpening || schemaLoading || editMode || discardRunConfirmation || tabCloseTask || countReview),
       transactionIdle: txStatusKnown && !txStatus.active
     }), (id) => {
       const connection = connections.find(candidate => candidate.id === id);
@@ -610,7 +622,7 @@
 
   $: if (diagnosticsPending && workspaceLoaded && !running && !connectionMutation && !closingWorkspace
       && !showConnectionModal && !showUpdatePreview && !discardRunConfirmation && !timingDetails && !transactionActivityOpen
-      && !picker && !explainSession && !explainOpening && !updateInstalling && !historyStorage && !queryPreparing && !reconnectReview && !exportSource) {
+      && !picker && !explainSession && !explainOpening && !updateInstalling && !historyStorage && !queryPreparing && !reconnectReview && !exportSource && !countReview) {
     diagnosticsPending = false;
     diagnosticsOpen = true;
   }
@@ -1108,7 +1120,7 @@
   function handleKeydown(event: KeyboardEvent) {
     if (event.defaultPrevented || !workspaceLoaded || closingWorkspace) return;
     if (tabCloseTask) { event.preventDefault(); return; }
-    if (picker || explainSession || explainOpening || diagnosticsOpen || reconnectReview || queryPreparing || connectionMutation || exportSource) return;
+    if (picker || explainSession || explainOpening || diagnosticsOpen || reconnectReview || queryPreparing || connectionMutation || exportSource || countReview) return;
     const fontAction = fontSizeShortcut(event);
     if (fontAction) {
       event.preventDefault();
@@ -1156,7 +1168,7 @@
     if (event.key === 'Enter' && !event.altKey && !event.isComposing) {
       const target = event.target;
       if (target instanceof Element && target.closest('.find-widget')) return;
-      if (target instanceof Element && target.closest('input, textarea, [contenteditable="true"]') && !target.closest('.monaco-editor')) return;
+      if (target instanceof Element && target.closest('input, textarea, [contenteditable="true"]') && !target.closest('.editor-host')) return;
       event.preventDefault();
       if (!event.repeat) void runQuery(event.shiftKey);
     } else if (event.key.toLowerCase() === 'b') {
@@ -1418,9 +1430,9 @@
 
   function beginOperation(kind: Operation['kind'], connectionId: string): Operation {
     const next: Operation = { token: crypto.randomUUID(), tabId: activeTab, resultId: selectedResult?.id ?? null, connectionId, kind, startedAt: Date.now(), cancelling: false };
-    if (kind === 'query' || kind === 'load') {
+    if (kind === 'query' || kind === 'load' || kind === 'count') {
       const initialStep: QueryProgressStep = { stage: 'gettingConnection', elapsedMs: 0 };
-      const finish = startActivity('query', kind === 'load' ? 'Load more rows' : 'Run query', connectionLabels[connectionId], next.token);
+      const finish = startActivity('query', kind === 'count' ? 'Count rows' : kind === 'load' ? 'Load more rows' : 'Run query', connectionLabels[connectionId], next.token);
       next.progress = { steps: [initialStep], finish };
       recordQueryActivity(next.token, initialStep);
     }
@@ -1565,7 +1577,7 @@
 
   async function runQuery(append = false) {
     if (closingWorkspace || !workspaceLoaded || explainOpening || explainSession) return;
-    if (discardRunConfirmation || reconnectReview || queryPreparing) return;
+    if (discardRunConfirmation || reconnectReview || queryPreparing || countReview) return;
     if (connectionMutation) { flash(connectionMutation); return; }
     if (operation) {
       if (!append) await cancelQuery();
@@ -1669,10 +1681,10 @@
       void loadConnectionStats();
       const invokeStart = performance.now();
       rememberConnection(op.connectionId);
-      const { statements, skippedHistorySnapshot, ...next } = await connectionTester.query(op.connectionId, () => api.executeQuery(target.sql, op.token, 0, undefined, op.connectionId, false, true));
+      const { statements, skippedHistorySnapshot, batchStatementsReplayable, ...next } = await connectionTester.query(op.connectionId, () => api.executeQuery(target.sql, op.token, 0, undefined, op.connectionId, false, true));
       const invokeEnd = performance.now();
       if (!isCurrentOperation(op)) return;
-      const incoming = statements?.length ? batchResultTabs(context, statements, null, next.commitFeedback)
+      const incoming = statements?.length ? batchResultTabs({ ...context, batchStatementsReplayable }, statements, null, next.commitFeedback)
         : [createResultTab(crypto.randomUUID(), { ...context, historyEntryIds: next.historyEntryIds }, next, null, skippedHistorySnapshot)];
       showQueryResults(tabId, incoming, append, pendingId);
       await tick();
@@ -1729,6 +1741,41 @@
       await api.cancelQuery(op.token);
     } catch (error) {
       if (isCurrentOperation(op)) { op.cancelling = false; operation = op; flash(`Cancellation failed: ${errorMessage(error)}`, true); }
+    }
+  }
+
+  function openResultCount() {
+    if (countReview || countBlockedReason || !selectedResult || !activeConnection || !countAction || selectedResult.totalRows !== undefined) return;
+    const { execution, historyEntryIds } = selectedResult.context;
+    countReview = { tabId: activeTab, resultId: selectedResult.id, connection: activeConnection, sql: execution.sql,
+      historyEntryId: historyEntryIds?.length === 1 ? historyEntryIds[0] : undefined };
+  }
+
+  async function runResultCount() {
+    const request = countReview;
+    countReview = null;
+    if (!request || closingWorkspace) return;
+    if (countBlockedReason || operation || request.tabId !== activeTab || request.resultId !== selectedResult?.id
+      || request.connection.id !== activeConnection?.id || request.connection.updatedAt !== activeConnection.updatedAt) {
+      flash(countBlockedReason || 'The result or connection changed. Open Get total again.', true);
+      return;
+    }
+    const op = beginOperation('count', request.connection.id);
+    let completion: ActivityCompletion = 'completed';
+    let errorCode: string | undefined;
+    try {
+      const counted = await connectionTester.query(op.connectionId, () => api.countResultRows(request.sql, op.token, op.connectionId, request.historyEntryId));
+      if (!isCurrentOperation(op)) return;
+      const total = counted.rows[0]?.total_rows;
+      if (typeof total !== 'string') throw new Error('The count query returned no total.');
+      patchResult(op.tabId, request.resultId, { totalRows: BigInt(total) });
+    } catch (error) {
+      const failure = normalizeAppError(error);
+      errorCode = failure.code ?? undefined;
+      completion = errorCode === '57014' ? 'cancelled' : 'failed';
+      if (isCurrentOperation(op)) flash(completion === 'cancelled' ? 'Count cancelled.' : `Count failed: ${failure.message}`, completion === 'failed');
+    } finally {
+      finishOperation(op, completion, errorCode);
     }
   }
 
@@ -3127,7 +3174,7 @@
           <ResultsGrid
             bind:this={resultsGrid}
             result={queryError ? null : result} hasDetails={Boolean(resultContext && (result || queryError || !resultOperation))}
-            {editableColumns} {editDisabledReason} {canLoadMore} {loadMoreBlockedReason}
+            {editableColumns} {editDisabledReason} {canLoadMore} {loadMoreBlockedReason} {countAction} totalRows={selectedResult?.totalRows}
             schemaItems={resultSession?.connectionId === tabConnectionId ? schemaItems : []}
             resultContext={`${activeTab}:${selectedResult?.id ?? ''}`}
             readOnly={!resultUsable} disabled={running || Boolean(connectionMutation)} changedCells={pendingChanges}
@@ -3165,7 +3212,7 @@
             {/snippet}
             {#snippet notices()}
               {#if resultOperation?.progress && nowMs - resultOperation.startedAt >= 250}
-                <QueryProgressLog steps={resultOperation.progress.steps} elapsedMs={nowMs - resultOperation.startedAt} />
+                <QueryProgressLog steps={resultOperation.progress.steps} elapsedMs={nowMs - resultOperation.startedAt} floating={resultOperation.kind === 'load' || resultOperation.kind === 'count'} />
               {/if}
               {#if editMode && !queryError}
                 <div class="edit-bar">
@@ -3184,7 +3231,7 @@
                   context={resultContext} result={queryError ? null : result} {themeKey}
                   executedAtLabel={formatHistoryTime(resultContext.executedAt)} durationMs={result?.durationMs ?? resultContext.durationMs}
                   outcome={queryError ? 'Failed' : resultCommitLabel || (historyContext && !result && !savedSnapshot ? 'No snapshot stored' : '')}
-                  onCopyLog={copyResultLog}
+                  onCopyLog={copyResultLog} {countAction} totalRows={selectedResult?.totalRows}
                 />
               {/if}
             {/snippet}
@@ -3293,6 +3340,23 @@
     loadedRows={exportSource.loaded.rows.length} queryBlockedReason={exportSource.queryBlockedReason}
     connectionName={exportSource.session?.connectionName} progress={exportProgress} busy={Boolean(exportWork)}
     onStart={startResultExport} onCancel={cancelResultExport} onClose={() => (exportSource = null)} />
+{/if}
+
+{#if countReview}
+  {@const appearance = appearances[countReview.connection.id]}
+  <Modal label="Get total rows?" onClose={() => countReview = null}>
+    <div class="modal" data-conn={appearance?.color ?? 'none'}>
+      <h2>Get total rows?</h2>
+      <p>Run a read-only <code>COUNT(*)</code> over this statement using current database data. Large queries can take a while.</p>
+      <ConnectionReviewSummary connection={countReview.connection} {appearance} />
+      <StatementPreviews statements={[countReview.sql]} {themeKey} />
+      <div class="row-actions">
+        <!-- svelte-ignore a11y_autofocus (Keep Cancel focused until the user chooses to run the count.) -->
+        <button type="button" autofocus on:click={() => countReview = null}>Cancel</button>
+        <button type="button" class="primary" disabled={Boolean(countBlockedReason)} on:click={runResultCount}>Run count</button>
+      </div>
+    </div>
+  </Modal>
 {/if}
 
 {#if toast}

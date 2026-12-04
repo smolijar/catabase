@@ -1,6 +1,7 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
   import ActionMenu from './ActionMenu.svelte';
+  import ResultRowCount from './ResultRowCount.svelte';
   import { formatBytes, historyEntryBytes } from '../lib/history';
   import type { HistoryEntry, ConnectionRecord } from '../lib/types';
   export let entry: HistoryEntry;
@@ -28,7 +29,13 @@
     <span role="img" aria-label={entry.isError ? 'Error' : 'Success'} title={entry.isError ? 'Error' : 'Success'} class:error-status={entry.isError} class="history-status"><Icon name={entry.isError ? 'close' : 'check'} size={12} /></span>
     <time title={entry.executedAt}>{new Date(entry.executedAt).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</time>
     <span>{entry.durationMs} ms</span>
-    {#if entry.rowCount != null}<span>{entry.rowCount} {entry.rowCount === 1 ? 'row' : 'rows'}</span>{/if}
+    {#if entry.rowCount != null}
+      <span>
+        {#if entry.totalRows != null}
+          <ResultRowCount loadedRows={entry.rowCount} totalRows={BigInt(entry.totalRows)} />
+        {:else}{entry.rowCount.toLocaleString()} {entry.rowCount === 1 ? 'row' : 'rows'}{/if}
+      </span>
+    {/if}
     <span class="history-size" title={sizeDetails}>{formatBytes(historyEntryBytes(entry))}</span>
   </div>
   {#if !grouped}

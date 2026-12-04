@@ -7,6 +7,8 @@
   import CellValueEditor from './CellValueEditor.svelte';
   import ActionMenu from './ActionMenu.svelte';
   import PaneResizer from './PaneResizer.svelte';
+  import ResultRowCount from './ResultRowCount.svelte';
+  import type { ResultCountAction } from './ResultRowCount.svelte';
   import { copyText, readClipboardText } from '../lib/clipboard';
   import { cellDisplayType, cellKind, cellText, columnHeaderInfo, parseCellDraft, positionAfterReorder, prettyCell, resultColumnType, sameCellValue, selectedResult, selectionBounds, selectionText, sortedRows, visibleRowWindow } from '../lib/resultsGrid';
   import type { CellPosition, GridSort, IndexedRow } from '../lib/resultsGrid';
@@ -25,6 +27,8 @@
   export let changedCells: Array<{ rowIndex: number; column: string; useDefault?: boolean }> = [];
   export let canLoadMore = false;
   export let loadMoreBlockedReason = '';
+  export let countAction: ResultCountAction | undefined = undefined;
+  export let totalRows: bigint | undefined = undefined;
   export let onLoadMore: () => Promise<void> = async () => {};
   export let onEditMany: (rowIndex: number, edits: Record<string, CellEdit>) => Record<string, unknown> | null;
   export let schemaItems: SchemaItem[] = [];
@@ -53,6 +57,7 @@
   let scrollElement: HTMLDivElement | undefined;
   let recordScrollElement: HTMLDivElement | undefined;
   let inspectorElement: HTMLElement | undefined;
+  let valueEditor: CellValueEditor | undefined;
   let gridWidth = 1000;
   let inspectorWidth = DEFAULT_CELL_DETAILS_WIDTH;
   let resizingInspector = false;
@@ -328,10 +333,9 @@
     }
     if (focusPanel) {
       await tick();
-      const editor = inspectorElement?.querySelector<HTMLElement>('input[type="search"]:not(:disabled)')
-        ?? inspectorElement?.querySelector<HTMLElement>('textarea:not(:disabled)')
-        ?? inspectorElement?.querySelector<HTMLElement>('input:not(:disabled)');
-      (editor ?? inspectorElement?.querySelector<HTMLElement>('.close-inspector'))?.focus();
+      const search = inspectorElement?.querySelector<HTMLElement>('input[type="search"]:not(:disabled)');
+      if (search) search.focus();
+      else if (!valueEditor?.focusInput()) inspectorElement?.querySelector<HTMLElement>('.close-inspector')?.focus();
     }
   }
 
@@ -418,7 +422,7 @@
   async function revealValueEditor() {
     editorDraft = { ...editorDraft, isNull: false, useDefault: false };
     await tick();
-    inspectorElement?.querySelector<HTMLElement>('textarea:not(:disabled), input[type="radio"]:not(:disabled)')?.focus();
+    valueEditor?.focusInput();
   }
 
   function chooseForeignKey(target: ForeignKeyTarget, row: Record<string, string | null>) {
@@ -756,41 +760,44 @@
             on:touchend={() => (touchPosition = null)}
             on:touchcancel={() => (touchPosition = null)}
           >
-            <table style:width={`${totalWidth}px`} aria-rowcount={rows.length + 1} aria-label="Query result; column sorting applies only to loaded rows">
-              <colgroup><col style:width="48px" />{#each columns as column}<col style:width={`${columnWidth(column.name, widths)}px`} />{/each}</colgroup>
-              <thead>
-                <tr>
-                  <th class="row-number" scope="col" title="Original result row number">#</th>
-                  {#each columns as column, columnIndex (columnIndex)}
-                    {@const sortTooltip = `${headers[columnIndex].tooltip}\nSort loaded rows: ascending → descending → original order`}
-                    <th scope="col" aria-sort={sort?.column === column.name ? sort.direction === 'asc' ? 'ascending' : 'descending' : 'none'}>
-                      <button class="column-sort" on:click={() => toggleSort(column.name)} title={sortTooltip} aria-label={sortTooltip}>
-                        {@render columnLabel(column, columnIndex)}
-                        <span class="column-direction" aria-hidden="true">{sort?.column === column.name ? sort.direction === 'asc' ? '↑' : '↓' : '↕'}</span>
-                      </button>
-                      <button class="column-resize" aria-label={`Resize ${column.name} column, ${columnWidth(column.name, widths)} pixels`} title="Drag to resize. Arrow keys adjust width; Shift for larger steps." on:pointerdown={(event) => startResize(event, column.name)} on:keydown={(event) => resizeKey(event, column.name)}><span></span></button>
-                    </th>
-                  {/each}
-                </tr>
-              </thead>
-              <tbody>
-                {#if rowWindow.top}<tr class="spacer-row" aria-hidden="true"><td colspan={columns.length + 1} style:height={`${rowWindow.top}px`}></td></tr>{/if}
-                {#each visibleRows as entry, visibleIndex (entry.originalIndex)}
-                  {@const rowIndex = rowWindow.first + visibleIndex}
-                  <tr aria-rowindex={rowIndex + 2}>
-                    <th scope="row" class="row-number">{entry.originalIndex + 1}</th>
+            <!-- The scroll extent belongs to the entire result, even while the rendered slice changes. -->
+            <div class="grid-canvas" style:width={`${totalWidth}px`} style:height={`${HEADER_HEIGHT + rows.length * ROW_HEIGHT}px`}>
+              <table aria-rowcount={rows.length + 1} aria-label="Query result; column sorting applies only to loaded rows">
+                <colgroup><col style:width="48px" />{#each columns as column}<col style:width={`${columnWidth(column.name, widths)}px`} />{/each}</colgroup>
+                <thead>
+                  <tr>
+                    <th class="row-number" scope="col" title="Original result row number">#</th>
                     {#each columns as column, columnIndex (columnIndex)}
-                      {@const tabbable = focus && focus.row >= rowWindow.first && focus.row < rowWindow.last
-                        ? focus.row === rowIndex && focus.column === columnIndex : visibleIndex === 0 && columnIndex === 0}
-                      <td class:selected={isSelected(rowIndex, columnIndex, bounds)} class:changed={changed.has(`${entry.originalIndex}\u001f${column.name}`)}>
-                        {@render cellButton(entry, rowIndex, column, columnIndex, tabbable)}
-                      </td>
+                      {@const sortTooltip = `${headers[columnIndex].tooltip}\nSort loaded rows: ascending → descending → original order`}
+                      <th scope="col" aria-sort={sort?.column === column.name ? sort.direction === 'asc' ? 'ascending' : 'descending' : 'none'}>
+                        <button class="column-sort" on:click={() => toggleSort(column.name)} title={sortTooltip} aria-label={sortTooltip}>
+                          {@render columnLabel(column, columnIndex)}
+                          <span class="column-direction" aria-hidden="true">{sort?.column === column.name ? sort.direction === 'asc' ? '↑' : '↓' : '↕'}</span>
+                        </button>
+                        <button class="column-resize" aria-label={`Resize ${column.name} column, ${columnWidth(column.name, widths)} pixels`} title="Drag to resize. Arrow keys adjust width; Shift for larger steps." on:pointerdown={(event) => startResize(event, column.name)} on:keydown={(event) => resizeKey(event, column.name)}><span></span></button>
+                      </th>
                     {/each}
                   </tr>
-                {/each}
-                {#if rowWindow.bottom}<tr class="spacer-row" aria-hidden="true"><td colspan={columns.length + 1} style:height={`${rowWindow.bottom}px`}></td></tr>{/if}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  <tr class="spacer-row" aria-hidden="true"><td colspan={columns.length + 1} style:height={`${rowWindow.top}px`}></td></tr>
+                  {#each visibleRows as entry, visibleIndex (entry.originalIndex)}
+                    {@const rowIndex = rowWindow.first + visibleIndex}
+                    <tr aria-rowindex={rowIndex + 2}>
+                      <th scope="row" class="row-number">{entry.originalIndex + 1}</th>
+                      {#each columns as column, columnIndex (columnIndex)}
+                        {@const tabbable = focus && focus.row >= rowWindow.first && focus.row < rowWindow.last
+                          ? focus.row === rowIndex && focus.column === columnIndex : visibleIndex === 0 && columnIndex === 0}
+                        <td class:selected={isSelected(rowIndex, columnIndex, bounds)} class:changed={changed.has(`${entry.originalIndex}\u001f${column.name}`)}>
+                          {@render cellButton(entry, rowIndex, column, columnIndex, tabbable)}
+                        </td>
+                      {/each}
+                    </tr>
+                  {/each}
+                  <tr class="spacer-row" aria-hidden="true"><td colspan={columns.length + 1} style:height={`${rowWindow.bottom}px`}></td></tr>
+                </tbody>
+              </table>
+            </div>
           </div>
         {/if}
         {#if inspectorCell && selectedColumn}
@@ -800,7 +807,9 @@
             <p class="cell-meta">Row {inspectorCell.originalIndex + 1} · {resultColumnType(selectedColumn) ?? 'Type unavailable'}{selectedColumn.generated ? ' · generated' : ''}{selectedColumn.nullable === false ? ' · not nullable' : ''}</p>
             <div class="inspector-editor" class:foreign-key-editor={foreignTargets.length > 0}>
               <div class="inspector-body">
-                <CellValueEditor column={selectedColumn} draft={editorDraft.text} isNull={editorDraft.isNull} useDefault={editorDraft.useDefault} pickerOnly={foreignTargets.length > 0} disabled={inspectorDisabled} error={editorDraft.error} onChange={editInspectorValue} onEditValue={revealValueEditor} />
+                <CellValueEditor bind:this={valueEditor} cellId={`${inspectorCell.originalIndex}:${inspectorCell.column}`}
+                  column={selectedColumn} draft={editorDraft.text} isNull={editorDraft.isNull} useDefault={editorDraft.useDefault} pickerOnly={foreignTargets.length > 0}
+                  disabled={inspectorDisabled} error={editorDraft.error} onChange={editInspectorValue} onEditValue={revealValueEditor} />
                 {#if foreignTargets.length}
                   {#key `${resultContext}:${inspectorCell.originalIndex}:${selectedColumn.name}`}
                     <ForeignKeyPicker targets={foreignTargets} disabled={inspectorDisabled} bind:search={foreignSearch} selectedRow={editorDraft.foreignRow} onLookup={onForeignKeyLookup} onCancel={onCancelLookup} onPick={chooseForeignKey} onTargetChange={() => { editorDraft.foreignRow = null; }} />
@@ -822,7 +831,7 @@
       </div>
       {#if result?.hasMore}
         <footer class="results-foot">
-          <span>{rows.length} loaded · more available</span>
+          <ResultRowCount loadedRows={rows.length} hasMore {totalRows} {countAction} />
           {#if loadMoreBlockedReason}<span>{loadMoreBlockedReason}</span>
           {:else if canLoadMore}<span>{recordMode ? 'Switch to Grid to load more' : 'Scroll down to load more'}</span>{/if}
         </footer>
@@ -835,7 +844,7 @@
 
 <style>
   .results-grid, .result-panel { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
-  .results-grid { color: var(--ink); background: var(--surface-1); }
+  .results-grid { position: relative; color: var(--ink); background: var(--surface-1); }
   .result-panel { container-type: inline-size; }
   .grid-tools { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-height: 27px; padding: 0 8px; flex-shrink: 0; border-bottom: 1px solid var(--line); background: var(--surface-0); }
   .grid-navigation { display: flex; align-items: center; align-self: stretch; gap: 8px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
@@ -856,6 +865,7 @@
   .grid-content { position: relative; display: flex; flex: 1; min-height: 0; min-width: 0; }
   .grid-content > :global(.pane-resizer) { flex: 0 0 7px; }
   .grid-scroll { flex: 1; min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+  .grid-canvas > table { width: 100%; }
   .details-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
   table { table-layout: fixed; border-collapse: separate; border-spacing: 0; font-size: 12px; }
   thead { position: sticky; top: 0; z-index: 2; }

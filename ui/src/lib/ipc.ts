@@ -54,6 +54,8 @@ export const api = {
   splitSql: (sql: string, editorBoundaries = true) => invoke<StatementRange[]>('split_sql', { sql, editorBoundaries }),
   executeQuery: (sql: string, queryToken: string, offset = 0, pageSize?: number, connectionId?: string, readOnlyReplay = false, captureBatchResults = false) =>
     invoke<QueryExecution>('execute_query', { sql, queryToken, offset, pageSize, connectionId, readOnlyReplay, captureBatchResults }),
+  countResultRows: (sql: string, queryToken: string, connectionId: string, historyEntryId?: number) =>
+    invoke<QueryExecution>('execute_query', { sql, queryToken, offset: 0, connectionId, countRows: { historyEntryId } }),
   explainQuery: (request: ExplainRequest) => invoke<ExplainResult>('explain_query', { request }),
   shareExplain: (request: ShareExplainRequest) => invoke<{ url: string }>('share_explain', { request }),
   openExplainLink: (url: string) => invoke<void>('open_explain_link', { url }),

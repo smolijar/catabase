@@ -71,7 +71,7 @@ test('successful history still opens row snapshots; stale rows never masquerade 
 test('grouped history opens each statement in order with the saved SQL, failure, or snapshot identity', () => {
   const entries = [
     { ...failedHistory, id: 40, query: 'BEGIN', isError: false, hasResult: false },
-    { ...failedHistory, id: 41, query: 'SELECT loaded\nLIMIT 200', isError: false, hasResult: true },
+    { ...failedHistory, id: 41, query: 'SELECT loaded\nLIMIT 200', isError: false, hasResult: true, rowCount: 200, totalRows: '9007199254740993' },
     failedHistory
   ];
   const tab = createHistoryTransactionTab('batch-2026', 'SQL batch', entries, 'Docker');
@@ -88,6 +88,8 @@ test('grouped history opens each statement in order with the saved SQL, failure,
   }
   assert.equal(tab.results[0].savedSnapshot, undefined);
   assert.deepEqual(tab.results[1].savedSnapshot, { entryId: 41, state: 'unloaded' });
+  assert.equal(tab.results[1].context.rowCount, 200);
+  assert.equal(tab.results[1].totalRows, 9007199254740993n);
   assert.deepEqual(tab.results[2].error, { message: failedHistory.errorMessage });
   assert.equal(tab.results[2].savedSnapshot, undefined);
 });

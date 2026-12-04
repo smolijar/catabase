@@ -10,7 +10,8 @@ type Token = {
 };
 
 export type SqlCompletionContext =
-  | { kind: 'none' | 'unqualified' }
+  | { kind: 'none' | 'unqualified' | 'relation' }
+  | { kind: 'keyword'; keyword: 'FROM' | 'JOIN' }
   | { kind: 'expression'; references: SqlReferenceSuggestion[] }
   | { kind: 'qualified'; tables: SchemaItem[]; columns: SchemaItem[] };
 
@@ -19,6 +20,7 @@ export interface SqlReferenceSuggestion {
   label: string;
   insertText: string;
   detail: string;
+  qualified?: boolean;
 }
 
 export interface SqlJoinSuggestion {
@@ -92,23 +94,23 @@ export function sqlJoinSuggestions(sql: string, offset: number, items: SchemaIte
     if (following && !['where', 'group', 'order', 'limit', 'join', 'left', 'right', 'inner', 'full'].some((word) => isWord(following, word))) return [];
   } else return [];
 
-  const joined = target.items[0];
   const suggestions: SqlJoinSuggestion[] = [];
   const seen = new Set<string>();
-  function add(owner: SchemaItem, fk: SchemaForeignKey, previous: Relation, reverse: boolean) {
-    const prior = previous.items[0];
-    const referenced = reverse ? joined : prior;
+  function add(source: Relation, destination: Relation, fk: SchemaForeignKey) {
+    const owner = source.items[0];
+    const referenced = destination.items[0];
     if (fk.referencedSchema !== referenced.schema || fk.referencedTable !== referenced.name
       || !fk.columns.length || fk.columns.length !== fk.referencedColumns.length
       || !fk.columns.every((name) => owner.columns.some((column) => column.name === name))
       || !fk.referencedColumns.every((name) => referenced.columns.some((column) => column.name === name))) return;
-    const joinedColumns = reverse ? fk.referencedColumns : fk.columns;
-    const previousColumns = reverse ? fk.columns : fk.referencedColumns;
-    const condition = joinedColumns.map((column, index) =>
-      `${target!.qualifier}.${sqlIdentifier(column)} = ${previous.qualifier}.${sqlIdentifier(previousColumns[index])}`
-    ).join(' and ');
-    if (seen.has(condition)) return;
-    seen.add(condition);
+    const comparisons = fk.columns.map((column, index) => [
+      `${source.qualifier}.${sqlIdentifier(column)}`,
+      `${destination.qualifier}.${sqlIdentifier(fk.referencedColumns[index])}`
+    ]);
+    const key = comparisons.map((pair) => JSON.stringify([...pair].sort())).sort().join(',');
+    if (seen.has(key)) return;
+    seen.add(key);
+    const condition = comparisons.map(([left, right]) => `${left} = ${right}`).join(' and ');
     suggestions.push({
       label: includeOn ? `on ${condition}` : condition,
       insertText: `${includeOn ? 'on ' : ''}${condition}`,
@@ -118,8 +120,9 @@ export function sqlJoinSuggestions(sql: string, offset: number, items: SchemaIte
   }
   for (const previous of relations.slice(0, relations.indexOf(target))) {
     if (previous.items.length !== 1 || !uniqueAlias(previous)) continue;
-    for (const fk of joined.foreignKeys ?? []) add(joined, fk, previous, false);
-    for (const fk of previous.items[0].foreignKeys ?? []) add(previous.items[0], fk, previous, true);
+    // Prefer following a reference from a row already in the query.
+    for (const fk of previous.items[0].foreignKeys ?? []) add(previous, target, fk);
+    for (const fk of target.items[0].foreignKeys ?? []) add(target, previous, fk);
   }
   return suggestions;
 }
@@ -131,7 +134,11 @@ export function sqlCompletionContext(sql: string, offset: number, items: SchemaI
   if (tokens.some((token) => token.kind === 'opaque' && token.start < cursor && cursor <= token.end)) {
     return { kind: 'none' };
   }
-  const before = tokens.filter((token) => token.start < cursor && token.kind !== 'opaque');
+  const statement = currentStatement(tokens, sql, cursor);
+  const before = statement.filter((token) => token.start < cursor && token.kind !== 'opaque' && sameScope(token.scope, scope));
+  const tail = before.at(-1);
+  const editing = tail?.kind === 'identifier' && tail.end >= cursor ? tail : undefined;
+  const complete = editing ? before.slice(0, -1) : before;
   const chain: string[] = [];
   let index = before.length - 1;
   if (isSymbol(before[index], '*')) index--;
@@ -141,10 +148,22 @@ export function sqlCompletionContext(sql: string, offset: number, items: SchemaI
     chain.unshift(before[index - 1].value);
     index -= 2;
   }
-  const statement = currentStatement(tokens, sql, cursor);
+  const qualified = chain.length >= 2
+    && (editing !== undefined || isSymbol(tail, '.') || (isSymbol(tail, '*') && tail?.end === cursor));
+  const beforeName = qualified ? before.slice(0, index + 1) : complete;
+  if (expectsRelation(beforeName)) return qualified
+    ? { kind: 'qualified', tables: items.filter((item) => item.schema === chain.at(-2)), columns: [] }
+    : { kind: 'relation' };
+
+  if (!qualified && !editing?.quoted) {
+    const partial = editing ? sql.slice(editing.start, cursor).toLowerCase() : '';
+    const following = statement.find((token) => token.start >= cursor && token.kind !== 'opaque' && sameScope(token.scope, scope));
+    const keyword = nextClauseKeyword(complete, partial, following);
+    if (keyword) return { kind: 'keyword', keyword };
+  }
   const relations = visibleRelations(statement, items, cursor, scope, tokens);
   const expression = expressionPosition(statement, cursor, scope, relations.length > 0);
-  if (chain.length < 2) return expression
+  if (!qualified) return expression
     ? { kind: 'expression', references: expressionReferences(relations) }
     : { kind: 'unqualified' };
 
@@ -171,8 +190,29 @@ export function sqlCompletionContext(sql: string, offset: number, items: SchemaI
   return {
     kind: 'qualified',
     tables: items.filter((item) => item.schema === qualifier),
-    columns: items.filter((item) => item.name === qualifier)
+    columns: matchingRelations(items, qualifier)
   };
+}
+
+function expectsRelation(tokens: Token[]): boolean {
+  let index = tokens.length - 1;
+  while (isWord(tokens[index], 'only') || isWord(tokens[index], 'lateral')) index--;
+  const previous = tokens[index];
+  return ['from', 'join', 'into', 'update'].some((word) => isWord(previous, word))
+    || (isWord(previous, 'using') && tokens.some((token) => isWord(token, 'delete')))
+    || (isSymbol(previous, ',') && ['from', 'join'].includes(nearestClause(tokens) ?? ''));
+}
+
+function nextClauseKeyword(tokens: Token[], partial: string, following: Token | undefined): 'FROM' | 'JOIN' | undefined {
+  const clause = nearestClause(tokens);
+  const previous = tokens.at(-1);
+  const beforeStar = tokens.at(-2);
+  const wildcard = isSymbol(previous, '*') && (isSymbol(beforeStar, '.') || isSymbol(beforeStar, ',')
+    || ['select', 'distinct', 'all'].some((word) => isWord(beforeStar, word)));
+  if (clause === 'select' && wildcard && 'from'.startsWith(partial) && !isWord(following, 'from')) return 'FROM';
+  const joinModifier = ['left', 'right', 'full', 'inner', 'outer', 'cross', 'natural'].some((word) => isWord(previous, word));
+  if (['from', 'join', 'on'].includes(clause ?? '') && joinModifier && 'join'.startsWith(partial)
+    && !isWord(following, 'join')) return 'JOIN';
 }
 
 function expressionReferences(relations: Relation[]): SqlReferenceSuggestion[] {
@@ -193,7 +233,7 @@ function expressionReferences(relations: Relation[]): SqlReferenceSuggestion[] {
     for (const column of item.columns) {
       const name = sqlIdentifier(column.name);
       const detail = `${item.schema}.${item.name} column (${column.typeName})`;
-      references.push({ kind: 'column', label: `${relation.qualifier}.${name}`, insertText: `${relation.qualifier}.${name}`, detail });
+      references.push({ kind: 'column', label: `${relation.qualifier}.${name}`, insertText: `${relation.qualifier}.${name}`, detail, qualified: true });
       // A bare name must resolve to one source, not cause an ambiguous-column error.
       if (occurrences.get(column.name) === 1) references.push({ kind: 'column', label: name, insertText: name, detail });
     }
@@ -313,6 +353,13 @@ function cteNames(tokens: Token[]): Set<string> {
   return ctes;
 }
 
+function matchingRelations(items: SchemaItem[], table: string, schema?: string): SchemaItem[] {
+  const matches = items.filter((item) => item.name === table && (schema === undefined || item.schema === schema));
+  if (schema !== undefined) return matches;
+  const visible = matches.filter((item) => item.visibleInSearchPath === true);
+  return visible.length ? visible : matches.filter((item) => item.visibleInSearchPath === undefined);
+}
+
 function relationDefinitions(tokens: Token[], items: SchemaItem[], cursor: number): Relation[] {
   const relations: Relation[] = [];
   const ctes = cteNames(tokens);
@@ -354,7 +401,7 @@ function relationDefinitions(tokens: Token[], items: SchemaItem[], cursor: numbe
     const table = name.at(-1);
     const schema = name.at(-2);
     const matches = derived || (name.length === 1 && ctes.has(table!)) ? []
-      : items.filter((item) => item.name === table && (!schema || item.schema === schema));
+      : matchingRelations(items, table!, schema);
     const explicitAlias = isWord(tokens[next], 'as');
     if (explicitAlias) next++;
     const alias = tokens[next];

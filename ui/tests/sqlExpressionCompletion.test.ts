@@ -72,8 +72,8 @@ test('ON, HAVING, GROUP BY, ORDER BY, SET and RETURNING use expression scope', (
 });
 
 test('FROM and JOIN keep catalog-wide lookup instead of restricting new relations', () => {
-  assert.deepEqual(complete('select * from |'), { kind: 'unqualified' });
-  assert.deepEqual(complete('select * from landlords l join |'), { kind: 'unqualified' });
+  assert.deepEqual(complete('select * from |'), { kind: 'relation' });
+  assert.deepEqual(complete('select * from landlords l join |'), { kind: 'relation' });
   assert.deepEqual(complete('select * from warehouse.|'), { kind: 'qualified', tables: [unrelated], columns: [] });
   assert.deepEqual(complete('select |'), { kind: 'unqualified' });
 });

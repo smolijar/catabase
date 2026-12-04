@@ -108,6 +108,7 @@ export interface BatchStatement {
 
 export interface QueryExecution extends QueryResult {
   statements?: BatchStatement[];
+  batchStatementsReplayable?: boolean;
   skippedHistorySnapshot?: SkippedHistorySnapshot;
 }
 
@@ -164,6 +165,7 @@ export interface HistoryEntry {
   query: string;
   durationMs: number;
   rowCount?: number | null;
+  totalRows?: string;
   resultSize?: number | null;
   isError: boolean;
   errorMessage?: string | null;
@@ -224,6 +226,7 @@ export interface SchemaItem {
   name: string;
   kind: string;
   tableOid?: number;
+  visibleInSearchPath?: boolean;
   columns: SchemaColumn[];
   rowKeys?: RowKey[];
   foreignKeys?: SchemaForeignKey[];

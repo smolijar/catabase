@@ -41,7 +41,7 @@ test('the reported LEFT JOIN suggests ON from the real foreign key and preserves
 });
 
 test('reverse joins, explicit AS aliases and unaliased relations work', () => {
-  assert.equal(complete('select * from properties p join landlords l |')[0].insertText, 'on l.id = p.landlord_id');
+  assert.equal(complete('select * from properties p join landlords l |')[0].insertText, 'on p.landlord_id = l.id');
   assert.equal(complete('select * from public.landlords AS l join public.properties AS p |')[0].insertText, 'on p.landlord_id = l.id');
   assert.equal(complete('select * from landlords left join properties |')[0].insertText, 'on properties.landlord_id = landlords.id');
 });
@@ -92,7 +92,7 @@ test('self joins expose both foreign-key directions as choices', () => {
     referencedTable: 'employees', referencedColumns: ['id']
   }]);
   assert.deepEqual(complete('select * from employees e join employees m |', [employees]).map((item) => item.insertText), [
-    'on m.manager_id = e.id', 'on m.id = e.manager_id'
+    'on e.manager_id = m.id', 'on m.manager_id = e.id'
   ]);
 });
 

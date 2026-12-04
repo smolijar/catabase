@@ -48,6 +48,28 @@ test('array editors explain native array syntax, empty arrays and the different 
   assert.doesNotMatch(html, /empty value is an empty string/);
 });
 
+test('JSON and JSONB share one editor, with the original text available while it loads', () => {
+  const draft = '{"key": "<b>42 \\"true\\"</b>", "n": -9007199254740993, "flags": [true, false, null]}';
+  for (const [typeName, typeOid] of [['json', 114], ['jsonb', 3802]]) {
+    const html = renderEditor({ column: { ...column, typeName, typeOid }, draft, disabled: true });
+    assert.match(html, /data-language="json"/);
+    assert.equal((html.match(/<textarea\b/g) ?? []).length, 1);
+    assert.match(html, /<textarea[^>]*disabled[^>]*>[^<]*-9007199254740993/);
+    assert.match(html, /&lt;b>42 \\"true\\"&lt;\/b>/);
+    assert.doesNotMatch(html, /<pre|<b>/);
+  }
+  assert.doesNotMatch(renderEditor({ draft }), /data-language="json"/);
+});
+
+test('JSON editor exposes invalid drafts and distinguishes JSON null from SQL NULL', () => {
+  const json = { ...column, typeName: 'jsonb', typeOid: 3802 };
+  const invalid = renderEditor({ column: json, draft: '{"name": "still typing', error: 'Enter valid JSON.' });
+  assert.match(invalid, /aria-invalid="true"/);
+  assert.match(invalid, /"still typing<\/textarea>/);
+  assert.match(renderEditor({ column: json, draft: 'null' }), /<textarea[^>]*>null<\/textarea>/);
+  assert.doesNotMatch(renderEditor({ column: json, isNull: true }), /data-language="json"|<textarea/);
+});
+
 test('non-FK NULL drafts have an Edit value action, including a disabled state', () => {
   const html = renderEditor({ isNull: true });
   assert.match(html, /No value will be stored/);

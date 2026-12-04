@@ -5,10 +5,12 @@ export interface ResultContext {
   execution: ExecutionTarget;
   executedSql?: string;
   fromBatch?: boolean;
+  batchStatementsReplayable?: boolean;
   connectionId: string | null;
   connectionName: string;
   executedAt: string;
   durationMs?: number;
+  rowCount?: number;
   historyEntryIds?: number[];
   snapshot: boolean;
 }
@@ -39,6 +41,7 @@ export interface ResultTab {
   originalRows: Record<string, unknown>[];
   pendingChanges: PendingChange[];
   editMode: boolean;
+  totalRows?: bigint;
   historySnapshotCandidates?: HistorySnapshotCandidate[];
   savedSnapshot?: { entryId: number; state: 'unloaded' | 'loading' | 'failed'; message?: string };
 }
@@ -101,8 +104,10 @@ function createHistoryResult(entry: HistoryEntry, result: QueryResult | null, co
     connectionId: entry.connectionId ?? null, connectionName,
     executedAt: entry.executedAt, durationMs: entry.durationMs, historyEntryIds: [entry.id], snapshot: true
   };
+  if (entry.rowCount != null) context.rowCount = entry.rowCount;
   const item = createResultTab(`history:${entry.id}`, context, entry.isError ? null : result,
     entry.isError ? { message: entry.errorMessage || 'This query failed, but no error message was saved.' } : null);
+  if (entry.totalRows != null) item.totalRows = BigInt(entry.totalRows);
   if (!result && entry.hasResult && !entry.isError) item.savedSnapshot = { entryId: entry.id, state: 'unloaded' };
   return item;
 }

@@ -7,7 +7,7 @@ use std::{
 use catabase_core::{
     ConnectionFields, CoreError, PgClient, QueryResult, QueryStage, ReflectionCache, RowUpdate,
     StatementHistory, StatementObserver, Storage, apply_row_updates, connect_client,
-    execute_on_client_observed,
+    execute_on_client_observed, sql::result_count_sql,
 };
 use serde_json::json;
 
@@ -34,6 +34,79 @@ async fn fixture_client() -> Result<PgClient, Box<dyn Error>> {
         ..ConnectionFields::default()
     };
     Ok(connect_client(&fields).await?)
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable PostgreSQL fixture in docs/development.md"]
+async fn count_reports_the_full_query_cardinality_instead_of_the_loaded_page()
+-> Result<(), Box<dyn Error>> {
+    let client = fixture_client().await?;
+    let reflection = ReflectionCache::default();
+    let source = "WITH sample AS (SELECT i % 12 AS bucket FROM generate_series(1, 200) AS t(i) ORDER BY i LIMIT 120)
+                  SELECT bucket FROM sample WHERE bucket > 3 GROUP BY bucket HAVING count(*) = 10
+                  UNION ALL SELECT 99 ORDER BY bucket; -- counted as one statement";
+    let page = execute_on_client_observed(&client, source, 0, 3, None, &reflection, None).await?;
+    assert_eq!(page.row_count, 3);
+    assert!(page.has_more);
+
+    client.batch_execute("BEGIN READ ONLY").await?;
+    let sql = result_count_sql(source).unwrap();
+    let count = execute_on_client_observed(&client, &sql, 0, None, None, &reflection, None).await?;
+    assert_eq!(count.rows, [json!({"total_rows": "9"})]);
+    assert!(!count.auto_limited);
+    client.batch_execute("ROLLBACK").await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable PostgreSQL fixture in docs/development.md"]
+async fn reflected_relations_follow_the_servers_search_path() -> Result<(), Box<dyn Error>> {
+    let client = fixture_client().await?;
+    client
+        .batch_execute(
+            "BEGIN;
+             CREATE SCHEMA completion_ledger;
+             CREATE TABLE public.completion_users (id integer PRIMARY KEY);
+             CREATE TABLE public.completion_accounts (user_id integer REFERENCES public.completion_users);
+             CREATE TABLE completion_ledger.completion_accounts (ledger_id integer);
+             SET LOCAL search_path = public, completion_ledger;",
+        )
+        .await?;
+    let reflection = ReflectionCache::default();
+    let public_first = reflection.refresh(&client).await?;
+    let public_accounts = public_first
+        .schemas
+        .iter()
+        .find(|item| item.schema == "public" && item.name == "completion_accounts")
+        .unwrap();
+    assert_eq!(public_accounts.visible_in_search_path, Some(true));
+    assert_eq!(public_accounts.foreign_keys[0].columns, ["user_id"]);
+    assert_eq!(
+        public_first
+            .schemas
+            .iter()
+            .find(|item| item.schema == "completion_ledger" && item.name == "completion_accounts")
+            .unwrap()
+            .visible_in_search_path,
+        Some(false)
+    );
+
+    client
+        .batch_execute("SET LOCAL search_path = completion_ledger, public")
+        .await?;
+    let ledger_first = reflection.refresh(&client).await?;
+    let accounts: Vec<_> = ledger_first
+        .schemas
+        .iter()
+        .filter(|item| {
+            item.name == "completion_accounts" && item.visible_in_search_path == Some(true)
+        })
+        .collect();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].schema, "completion_ledger");
+    assert_eq!(accounts[0].columns[0].name, "ledger_id");
+    client.batch_execute("ROLLBACK").await?;
+    Ok(())
 }
 
 #[tokio::test]

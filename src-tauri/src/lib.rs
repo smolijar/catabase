@@ -29,7 +29,7 @@ use catabase_core::{
     create_pool, execute_on_client_observed, get_ddl_on_client as load_ddl,
     lookup_foreign_key_values as lookup_fk_values, parse_connection_url as parse_url,
     requires_transaction, split_editor_statements, split_statements,
-    sql::{row_change_verb, transaction_activity_scope},
+    sql::{result_count_sql, row_change_verb, transaction_activity_scope},
     test_connection as test_pg_connection, validate_transaction_sql,
 };
 use export_file::{ExportFile, ExportFileRequest};
@@ -170,6 +170,8 @@ struct QueryExecution {
     skipped_history_snapshot: Option<SkippedHistorySnapshot>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     statements: Vec<BatchStatement>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    batch_statements_replayable: bool,
 }
 
 impl From<QueryResult> for QueryExecution {
@@ -180,6 +182,7 @@ impl From<QueryResult> for QueryExecution {
             history_entry_ids: Vec::new(),
             skipped_history_snapshot: None,
             statements: Vec::new(),
+            batch_statements_replayable: false,
         }
     }
 }
@@ -197,6 +200,7 @@ impl QueryExecution {
             history_entry_ids: Vec::new(),
             skipped_history_snapshot: None,
             statements: Vec::new(),
+            batch_statements_replayable: false,
             commit_feedback: Some(CommitFeedback {
                 outcome,
                 transaction_id,
@@ -512,6 +516,12 @@ fn editor_statement_range(sql: &str, range: StatementRange) -> StatementRange {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CountRowsRequest {
+    history_entry_id: Option<i64>,
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // Tauri command arguments are the public IPC shape.
 async fn execute_query(
@@ -524,8 +534,18 @@ async fn execute_query(
     connection_id: Option<String>,
     read_only_replay: Option<bool>,
     capture_batch_results: Option<bool>,
+    count_rows: Option<CountRowsRequest>,
 ) -> Result<QueryExecution, AppError> {
     let _workspace = state.updates.workspace_operation()?;
+    let sql = if count_rows.is_some() {
+        result_count_sql(&sql).ok_or_else(|| {
+            CoreError::message(
+                "Counting requires one read-only query eligible for automatic paging.",
+            )
+        })?
+    } else {
+        sql
+    };
     // Capture connection/setup failures too. Statement observers replace this
     // context with the exact statement once execution begins.
     let _diagnostic_query = diagnostics::track_query(&app, &sql);
@@ -533,9 +553,11 @@ async fn execute_query(
     let diagnostic_observer =
         diagnostics::QueryObserver::new(&app).with_progress(&query_token, command_start);
     diagnostic_observer.progress(QueryStage::GettingConnection);
-    let read_only_replay = read_only_replay.unwrap_or(false);
+    let read_only_replay = count_rows.is_some() || read_only_replay.unwrap_or(false);
     // Load more and paged exports use an explicit batch size.
-    let page_size = if read_only_replay {
+    let page_size = if count_rows.is_some() {
+        None
+    } else if read_only_replay {
         Some(page_size.unwrap_or(DEFAULT_AUTO_LIMIT_ROWS))
     } else {
         let limits = state.storage.result_limits()?;
@@ -585,8 +607,18 @@ async fn execute_query(
                     execution.skipped_history_snapshot = history.last_skipped_snapshot();
                 }
                 execution.statements = statements;
+                let mut history_ms = history.save_time_ms();
+                if let Some(id) = count_rows.and_then(|request| request.history_entry_id)
+                    && let Some(total) = execution.result.rows.first()
+                        .and_then(|row| row.get("total_rows"))
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|value| value.parse::<i64>().ok())
+                {
+                    let save_started = Instant::now();
+                    notify_history(&app, state.storage.save_history_total(id, &active.id, total));
+                    history_ms += save_started.elapsed().as_secs_f64() * 1000.0;
+                }
                 let total_ms = command_start.elapsed().as_secs_f64() * 1000.0;
-                let history_ms = history.save_time_ms();
                 if let Some(timings) = execution.result.timings.as_mut() {
                     timings.command = Some(CommandTimings {
                         setup_ms: (total_ms - timings.total_ms - history_ms).max(0.0),
@@ -1403,7 +1435,7 @@ async fn run_query_with_state(
             }
             release_client(client, &result);
             result.map(|result| {
-                if needs_transaction {
+                let mut execution = if needs_transaction {
                     QueryExecution::with_commit_feedback(
                         result,
                         CommitOutcome::Committed,
@@ -1412,7 +1444,11 @@ async fn run_query_with_state(
                     )
                 } else {
                     result.into()
-                }
+                };
+                // Only statements from a read-only batch run outside a held
+                // transaction can be counted separately from the other statements.
+                execution.batch_statements_replayable = statement_count > 1 && !needs_transaction;
+                execution
             })
         }
     }
@@ -1424,7 +1460,7 @@ fn validate_replay_sql(sql: &str) -> Result<(), CoreError> {
         || requires_transaction(sql)
     {
         return Err(CoreError::message(
-            "Automatic paging and export can only replay one read-only query. Run this SQL explicitly instead.",
+            "Paging, counting and export can only replay one read-only query. Run this SQL explicitly instead.",
         ));
     }
     Ok(())
@@ -1441,7 +1477,7 @@ async fn execute_read_only_replay(
         .await?;
     if tx.is_some() {
         return Err(CoreError::message(
-            "Commit or roll back the open transaction before loading more rows or re-running an export. You can still save the loaded rows.",
+            "Commit or roll back the open transaction before re-running a query for paging, counting or export. You can still save the loaded rows.",
         ));
     }
     let client = cancelled.setup(checkout_pool_client(run.pool)).await?;

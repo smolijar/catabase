@@ -504,14 +504,26 @@ pub(crate) fn auto_limit_clause(
     offset: usize,
     page_size: usize,
 ) -> Option<(usize, String)> {
+    Some((
+        pageable_query_end(sql)?,
+        format!(" LIMIT {} OFFSET {offset}", page_size.saturating_add(1)),
+    ))
+}
+
+/// Count the rows of the original query before adding Catabase's page limit.
+pub fn result_count_sql(sql: &str) -> Option<String> {
+    let end = pageable_query_end(sql)?;
+    Some(format!(
+        "SELECT pg_catalog.count(*) AS total_rows\nFROM (\n{}\n) AS result_rows",
+        sql[..end].trim()
+    ))
+}
+
+fn pageable_query_end(sql: &str) -> Option<usize> {
     if classify_statement(sql) != StatementKind::SelectLike {
         return None;
     }
-    let at = crate::sql_safety::auto_limit_insertion(sql)?;
-    Some((
-        at,
-        format!(" LIMIT {} OFFSET {offset}", page_size.saturating_add(1)),
-    ))
+    crate::sql_safety::auto_limit_insertion(sql)
 }
 
 fn strip_leading_comments(mut sql: &str) -> &str {
@@ -1064,6 +1076,34 @@ SELECT name FROM LANDLORDS"#;
             "SELECT 1; SELECT 2",
         ] {
             assert!(auto_limit_sql(sql, 0, 200).is_none(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn count_uses_only_the_original_statement_and_preserves_its_contents() {
+        let query = "WITH sample AS (SELECT 'žaba;🐈' AS name LIMIT 1) SELECT * FROM sample";
+        for suffix in [
+            "",
+            ";",
+            "; -- trailing comment",
+            " -- trailing comment; SELECT 99",
+        ] {
+            let count = result_count_sql(&format!("{query}{suffix}")).unwrap();
+            assert_eq!(
+                count,
+                format!(
+                    "SELECT pg_catalog.count(*) AS total_rows\nFROM (\n{query}\n) AS result_rows"
+                )
+            );
+            assert!(!crate::requires_transaction(&count));
+        }
+        for sql in [
+            "SELECT 1; SELECT 2",
+            "SELECT * FROM accounts LIMIT 10",
+            "SELECT * FROM accounts FOR UPDATE",
+            "WITH changed AS (DELETE FROM accounts RETURNING *) SELECT * FROM changed",
+        ] {
+            assert!(result_count_sql(sql).is_none(), "{sql}");
         }
     }
 

@@ -244,6 +244,8 @@ pub struct HistoryEntry {
     pub query: String,
     pub duration_ms: i64,
     pub row_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_rows: Option<String>,
     pub result_size: Option<i64>,
     pub is_error: bool,
     pub error_message: Option<String>,
@@ -947,6 +949,20 @@ impl Storage {
         Ok(entries)
     }
 
+    pub fn save_history_total(
+        &self,
+        id: i64,
+        connection_id: &str,
+        total: i64,
+    ) -> Result<(), CoreError> {
+        self.lock()?.execute(
+            "UPDATE query_history SET total_rows = ?3
+             WHERE id = ?1 AND connection_id = ?2 AND is_error = 0 AND row_count IS NOT NULL",
+            params![id, connection_id, total],
+        )?;
+        Ok(())
+    }
+
     pub fn history_stats(&self) -> Result<HistoryStats, CoreError> {
         let conn = self.lock()?;
         conn.query_row(
@@ -1178,7 +1194,8 @@ const HISTORY_EXECUTION_SIZE: &str = "24 + 1 + length(CAST(h.query_hash AS BLOB)
     COALESCE(length(CAST(h.started_at AS BLOB)), 0) +
     COALESCE(length(CAST(h.connection_id AS BLOB)), 0) + COALESCE(length(CAST(h.error_message AS BLOB)), 0) +
     COALESCE(length(CAST(h.result_metadata AS BLOB)), 0) + COALESCE(length(CAST(h.transaction_id AS BLOB)), 0) +
-    CASE WHEN h.skipped_snapshot_limit_kib IS NULL THEN 0 ELSE 4 END";
+    CASE WHEN h.skipped_snapshot_limit_kib IS NULL THEN 0 ELSE 4 END +
+    CASE WHEN h.total_rows IS NULL THEN 0 ELSE 8 END";
 
 fn history_select() -> String {
     format!("SELECT h.id, h.connection_id, q.query, h.duration_ms, h.row_count, r.byte_size, h.is_error,
@@ -1187,7 +1204,7 @@ fn history_select() -> String {
         (SELECT COUNT(*) FROM query_history WHERE query_hash = h.query_hash),
         (SELECT COUNT(*) FROM query_history WHERE result_hash = h.result_hash),
         t.id, t.kind, t.status, (SELECT COUNT(*) FROM query_history WHERE transaction_id = t.id), h.started_at,
-        h.skipped_snapshot_limit_kib
+        h.skipped_snapshot_limit_kib, CAST(h.total_rows AS TEXT)
         FROM query_history h JOIN history_queries q ON q.hash = h.query_hash
         LEFT JOIN history_results r ON r.hash = h.result_hash
         LEFT JOIN history_transactions t ON t.id = h.transaction_id")
@@ -1271,6 +1288,11 @@ fn migrate_history(conn: &mut Connection) -> Result<(), CoreError> {
             "ALTER TABLE query_history ADD COLUMN skipped_snapshot_limit_kib INTEGER;",
         )?;
     }
+    if !history_columns.iter().any(|name| name == "total_rows") {
+        tx.execute_batch(
+            "ALTER TABLE query_history ADD COLUMN total_rows INTEGER CHECK (total_rows >= 0);",
+        )?;
+    }
     tx.execute_batch("CREATE TABLE IF NOT EXISTS history_transactions (id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_history_transaction ON query_history(transaction_id, id);")?;
     tx.commit()?;
@@ -1343,6 +1365,7 @@ fn row_to_history(row: &rusqlite::Row<'_>) -> Result<HistoryEntry, rusqlite::Err
         query: row.get(2)?,
         duration_ms: row.get(3)?,
         row_count: row.get(4)?,
+        total_rows: row.get(22)?,
         result_size: row.get(5)?,
         is_error: row.get::<_, i64>(6)? == 1,
         error_message: row.get(7)?,
@@ -1469,6 +1492,65 @@ mod tests {
                 serde_json::json!({ "columns": [{"name": "id", "typeName": "int4"}], "rows": [{"id": value}], "rowCount": 1, "durationMs": ms, "timings": {"totalMs": ms}, "hasMore": false }),
             ),
         }
+    }
+
+    #[test]
+    fn counted_total_persists_on_its_execution_independently_of_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history-without-totals.sqlite3");
+        let storage = Storage::open(&path).unwrap();
+        let transaction = storage.start_history_transaction("batch").unwrap();
+        let fixture = history_fixture("SELECT id FROM things LIMIT 2 OFFSET 0", 1, 5);
+        let repeat_id = storage.insert_history(fixture.clone()).unwrap();
+        let repeat_snapshot = storage.history_result(repeat_id).unwrap();
+        let counted_id = storage
+            .insert_history(NewHistoryEntry {
+                transaction_id: Some(transaction.clone()),
+                result_json: None,
+                ..fixture
+            })
+            .unwrap();
+        storage
+            .lock()
+            .unwrap()
+            .execute_batch("ALTER TABLE query_history DROP COLUMN total_rows;")
+            .unwrap();
+        drop(storage);
+
+        let storage = Storage::open(&path).unwrap();
+        storage
+            .save_history_total(counted_id, "different-connection", 40)
+            .unwrap();
+        assert!(
+            storage.history_entries(&[counted_id]).unwrap()[0]
+                .total_rows
+                .is_none()
+        );
+        storage
+            .save_history_total(counted_id, "docker", 9_007_199_254_740_993)
+            .unwrap();
+        drop(storage);
+
+        let reopened = Storage::open(&path).unwrap();
+        let page = reopened
+            .history_transaction_page(&transaction, 0, 10)
+            .unwrap();
+        let [counted] = page.entries.as_slice() else {
+            panic!("expected one statement in the batch");
+        };
+        assert_eq!(counted.id, counted_id);
+        assert_eq!(counted.row_count, Some(1));
+        assert!(!counted.has_result);
+        assert_eq!(
+            serde_json::to_value(counted).unwrap()["totalRows"],
+            "9007199254740993"
+        );
+        assert!(
+            reopened.history_entries(&[repeat_id]).unwrap()[0]
+                .total_rows
+                .is_none()
+        );
+        assert_eq!(reopened.history_result(repeat_id).unwrap(), repeat_snapshot);
     }
 
     #[test]
