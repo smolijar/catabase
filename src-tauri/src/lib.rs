@@ -2005,6 +2005,7 @@ pub fn run() {
             diagnostics::open_diagnostic_issue,
             updater::updater_status,
             updater::check_for_update,
+            updater::update_changelog,
             updater::install_update,
             updater::open_releases,
             updater::open_release_link,

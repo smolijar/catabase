@@ -4,9 +4,12 @@ export interface UpdaterStatus {
   unavailableReason: string | null;
 }
 
-export interface AvailableUpdate {
+export interface UpdateRelease {
   version: string;
   notes: string | null;
+}
+
+export interface AvailableUpdate extends UpdateRelease {
   publishedAt: string | null;
 }
 

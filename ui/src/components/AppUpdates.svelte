@@ -1,7 +1,6 @@
 <script lang="ts">
   import Switch from './Switch.svelte';
   import ReleaseNotes from './ReleaseNotes.svelte';
-  import { api } from '../lib/ipc';
   import type { UpdateState } from '../lib/appUpdates';
   export let state: UpdateState;
   export let automatic = true;
@@ -20,7 +19,9 @@
     <p>Checks when the app is in the foreground, at most every four hours. Installing an update restarts Catabase.</p>
     {#if state.update}
       <p class="available">Version {state.update.version} is available.</p>
-      {#if state.update.notes}<details><summary>What’s new</summary><ReleaseNotes source={state.update.notes} onLink={api.openReleaseLink} /></details>{/if}
+      {#key state.update.version}
+        <ReleaseNotes update={state.update} {onReleases} />
+      {/key}
     {:else if state.checkedAt && !state.error}
       <p>You’re up to date.</p>
     {/if}
@@ -42,6 +43,4 @@
   .available { color: var(--accent); }
   .update-error { color: var(--danger); }
   .checked-at { font-size: 11px; }
-  details { margin: 12px 0; }
-  summary { cursor: pointer; }
 </style>

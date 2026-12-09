@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { UpdaterStatus, UpdateCheck } from './appUpdates';
+import type { UpdaterStatus, UpdateCheck, UpdateRelease } from './appUpdates';
 import type { ExplainRequest, ExplainResult, ShareExplainRequest } from './explain';
 import type { DiagnosticReport } from './diagnostics';
 import type { ExportFileRequest } from './export';
@@ -35,6 +35,7 @@ export const api = {
   openDiagnosticIssue: (title: string, body: string) => invoke<void>('open_diagnostic_issue', { title, body }),
   updaterStatus: () => invoke<UpdaterStatus>('updater_status'),
   checkForUpdate: () => invoke<UpdateCheck>('check_for_update'),
+  updateChangelog: (version: string) => invoke<UpdateRelease[]>('update_changelog', { version }),
   installUpdate: (version: string) => invoke<void>('install_update', { version }),
   openReleases: () => invoke<void>('open_releases'),
   openReleaseLink: (url: string) => invoke<void>('open_release_link', { url }),

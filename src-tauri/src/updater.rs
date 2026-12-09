@@ -1,9 +1,11 @@
 use std::{
+    collections::BTreeMap,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
-use serde::Serialize;
+use semver::Version;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::sync::{Mutex, RwLock, RwLockReadGuard};
@@ -12,6 +14,7 @@ use super::{AppError, AppState, CoreError};
 
 const UPDATE_ENDPOINT: &str =
     "https://github.com/smolijar/catabase/releases/latest/download/latest.json";
+const RELEASES_API: &str = "https://api.github.com/repos/smolijar/catabase/releases";
 const PROGRESS_EVENT: &str = "catabase:update-progress";
 
 #[derive(Default)]
@@ -69,6 +72,20 @@ pub(super) struct UpdateInfo {
 pub(super) struct UpdateCheck {
     current_version: String,
     update: Option<UpdateInfo>,
+}
+
+#[derive(Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    body: Option<String>,
+    draft: bool,
+    prerelease: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct UpdateRelease {
+    version: String,
+    notes: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -177,6 +194,84 @@ pub(super) async fn check_for_update(
         current_version: app.package_info().version.to_string(),
         update: info,
     })
+}
+
+fn releases_between(
+    releases: Vec<GitHubRelease>,
+    current: &Version,
+    latest: &Version,
+) -> Vec<UpdateRelease> {
+    let mut changelog = BTreeMap::new();
+    for release in releases {
+        if release.draft || release.prerelease {
+            continue;
+        }
+        let Some(tag) = release.tag_name.strip_prefix('v') else {
+            continue;
+        };
+        let Ok(version) = Version::parse(tag) else {
+            continue;
+        };
+        if version.pre.is_empty()
+            && version.build.is_empty()
+            && &version > current
+            && &version <= latest
+        {
+            changelog.insert(
+                version,
+                release.body.filter(|notes| !notes.trim().is_empty()),
+            );
+        }
+    }
+    changelog
+        .into_iter()
+        .rev()
+        .map(|(version, notes)| UpdateRelease {
+            version: version.to_string(),
+            notes,
+        })
+        .collect()
+}
+
+async fn fetch_releases() -> Result<Vec<GitHubRelease>, reqwest::Error> {
+    const PAGE_SIZE: usize = 100;
+    let client = reqwest::Client::builder().user_agent("Catabase").build()?;
+    let mut releases = Vec::new();
+    for page in 1.. {
+        let batch: Vec<GitHubRelease> = client
+            .get(RELEASES_API)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .query(&[("per_page", PAGE_SIZE), ("page", page)])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let last_page = batch.len() < PAGE_SIZE;
+        releases.extend(batch);
+        if last_page {
+            break;
+        }
+    }
+    Ok(releases)
+}
+
+#[tauri::command]
+pub(super) async fn update_changelog(
+    app: AppHandle,
+    version: String,
+) -> Result<Vec<UpdateRelease>, AppError> {
+    let latest =
+        Version::parse(&version).map_err(|_| CoreError::message("Invalid update version."))?;
+    let current = &app.package_info().version;
+    if latest <= *current {
+        return Ok(Vec::new());
+    }
+    let releases = tokio::time::timeout(Duration::from_secs(8), fetch_releases())
+        .await
+        .map_err(|_| CoreError::message("Loading release notes timed out."))?
+        .map_err(|_| CoreError::message("Could not load release notes."))?;
+    Ok(releases_between(releases, current, &latest))
 }
 
 #[tauri::command]
@@ -354,6 +449,47 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn changelog_covers_the_update_range_in_semver_order() {
+        let release = |tag: &str, body: &str| GitHubRelease {
+            tag_name: tag.into(),
+            body: Some(body.into()),
+            draft: false,
+            prerelease: false,
+        };
+        let releases = vec![
+            release("v0.1.18", "Keychain changes"),
+            release("v0.1.100", "Latest changes"),
+            release("v0.1.17", "Already installed"),
+            release("v0.1.101", "Newer than the offered update"),
+            release("v0.1.19", " "),
+            release("nightly", "Non-versioned release"),
+            GitHubRelease {
+                draft: true,
+                ..release("v0.1.20", "Draft changes")
+            },
+            GitHubRelease {
+                prerelease: true,
+                ..release("v0.1.21", "Preview changes")
+            },
+            release("v0.1.22-rc.1", "Release candidate changes"),
+        ];
+        let changelog =
+            releases_between(releases, &Version::new(0, 1, 17), &Version::new(0, 1, 100));
+        let notes: Vec<_> = changelog
+            .iter()
+            .map(|release| (release.version.as_str(), release.notes.as_deref()))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                ("0.1.100", Some("Latest changes")),
+                ("0.1.19", None),
+                ("0.1.18", Some("Keychain changes")),
+            ]
+        );
+    }
 
     #[test]
     fn only_configured_packaged_macos_builds_can_update() {
