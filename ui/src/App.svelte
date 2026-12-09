@@ -442,12 +442,12 @@
     counting: resultOperation?.kind === 'count',
     blockedReason: countBlockedReason, onGetTotal: openResultCount
   } : undefined;
-  $: offlineSchemaConnection = !liveConnectionId && sidebarOpen && sidebar === 'schema'
+  $: offlineSchemaConnection = !liveConnectionId
     ? resumeConnection(connections, tabConnectionId, connectionScope === 'global' ? globalConnectionId ?? lastConnectionId : lastConnectionId, focusedConnectionLocked)
     : null;
-  $: sidebarSchemaItems = liveConnectionId ? schemaItems : cachedSchema?.tree.schemas ?? [];
-  $: schemaObjectCount = `${sidebarSchemaItems.length} ${sidebarSchemaItems.length === 1 ? 'object' : 'objects'}`;
-  $: schemaGroups = groupSchemaItems(sidebarSchemaItems, schemaSearch);
+  $: availableSchemaItems = liveConnectionId ? schemaItems : cachedSchema?.tree.schemas ?? [];
+  $: schemaObjectCount = `${availableSchemaItems.length} ${availableSchemaItems.length === 1 ? 'object' : 'objects'}`;
+  $: schemaGroups = groupSchemaItems(availableSchemaItems, schemaSearch);
   $: if (workspaceLoaded) scheduleDraftSave(sql, activeTab, tabConnectionId, tabs, archivedTabs);
   $: if (workspaceLoaded) void refreshSchemaForConnection(liveConnectionId);
   $: if (workspaceLoaded) void loadCachedSchema(offlineSchemaConnection);
@@ -2976,7 +2976,7 @@
             {:else}
               <div class="empty-state compact"><strong>No connection selected</strong><p>Choose a connection to browse its schema.</p></div>
             {/if}
-          {:else if sidebarSchemaItems.length > 0 && schemaGroups.length === 0}
+          {:else if availableSchemaItems.length > 0 && schemaGroups.length === 0}
             <div class="empty-state compact"><strong>No schema matches</strong><p>Try another name or type.</p></div>
           {/if}
           {#each schemaGroups as group (group.name)}
@@ -3143,7 +3143,7 @@
             {themeKey}
             onPosition={(line, column) => { cursorLine = line; cursorColumn = column; }}
             viewState={editorViewState}
-            {schemaItems}
+            schemaItems={availableSchemaItems}
           />
         {/key}
         {/if}
