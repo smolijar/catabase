@@ -38,6 +38,36 @@ async fn fixture_client() -> Result<PgClient, Box<dyn Error>> {
 
 #[tokio::test]
 #[ignore = "requires the disposable PostgreSQL fixture in docs/development.md"]
+async fn interval_results_match_postgres_text_and_keep_array_values() -> Result<(), Box<dyn Error>>
+{
+    let client = fixture_client().await?;
+    client.batch_execute("SET IntervalStyle = postgres").await?;
+    let cache = ReflectionCache::default();
+    let sql = "SELECT duration, duration::text AS server_text, ARRAY[duration, NULL] AS durations
+               FROM (VALUES
+                 (1, TIMESTAMPTZ '2026-12-07 17:26:10.123456+00' - TIMESTAMPTZ '2026-12-07 11:00:00+00'),
+                 (2, INTERVAL '1 year 2 mons -3 days +26:04:05.123456'),
+                 (3, INTERVAL '-1 mon +2 days -00:00:00.000001'),
+                 (4, INTERVAL '0'),
+                 (5, NULL::interval)
+               ) AS samples(id, duration) ORDER BY id";
+    let result = execute_on_client_observed(&client, sql, 0, 200, None, &cache, None).await?;
+    assert_eq!(result.columns[0].type_name, "interval");
+    assert_eq!(result.rows.len(), 5);
+    assert_eq!(result.rows[0]["duration"], "06:26:10.123456");
+    for row in result.rows {
+        assert_eq!(row["duration"], row["server_text"]);
+        let array = match row["server_text"].as_str() {
+            Some(duration) => format!(r#"{{"{duration}",NULL}}"#),
+            None => "{NULL,NULL}".into(),
+        };
+        assert_eq!(row["durations"], array);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable PostgreSQL fixture in docs/development.md"]
 async fn count_reports_the_full_query_cardinality_instead_of_the_loaded_page()
 -> Result<(), Box<dyn Error>> {
     let client = fixture_client().await?;

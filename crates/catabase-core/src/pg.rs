@@ -34,6 +34,7 @@ pub type PgCancelToken = CancelToken;
 pub(crate) const MAX_QUERY_PAGE_SIZE: usize = 10_000;
 
 mod arrays;
+mod interval;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1176,6 +1177,9 @@ fn cell_to_json(row: &Row, index: usize, ty: &Type) -> Result<Value, CoreError> 
             .flatten()
             .map(|value| Value::String(value.to_rfc3339()))
             .unwrap_or(Value::Null),
+        Type::INTERVAL => row
+            .try_get::<_, Option<interval::PgInterval>>(index)?
+            .map_or(Value::Null, |value| Value::String(value.to_string())),
         _ => row
             .try_get::<usize, Option<String>>(index)
             .ok()

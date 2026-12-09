@@ -4,7 +4,10 @@ use fallible_iterator::FallibleIterator;
 use postgres_protocol::types::{ArrayDimension, array_from_sql};
 use tokio_postgres::types::{FromSql, Kind, Type};
 
-use super::{DateTime, EnumLabel, ExactNumeric, NaiveDate, NaiveDateTime, RawJson, Utc, Uuid};
+use super::{
+    DateTime, EnumLabel, ExactNumeric, NaiveDate, NaiveDateTime, RawJson, Utc, Uuid,
+    interval::PgInterval,
+};
 
 type Error = Box<dyn std::error::Error + Sync + Send>;
 
@@ -106,6 +109,7 @@ fn element_text(ty: &Type, raw: &[u8]) -> Result<String, Error> {
         Type::TIMESTAMP | Type::TIMESTAMPTZ if raw == i64::MIN.to_be_bytes() => "-infinity".into(),
         Type::TIMESTAMP => decode!(NaiveDateTime),
         Type::TIMESTAMPTZ => DateTime::<Utc>::from_sql(ty, raw)?.to_rfc3339(),
+        Type::INTERVAL => PgInterval::from_sql(ty, raw)?.to_string(),
         Type::BYTEA => {
             let mut text = String::from("\\x");
             for byte in raw {
