@@ -76,7 +76,6 @@
       cursorWidth: 2,
       padding: { top: 8, bottom: 8 },
       renderLineHighlight: 'all',
-      lineNumbersMinChars: 3,
       // Keep Find/Replace over the text instead of inserting a top view zone.
       find: { addExtraSpaceOnTop: false },
       minimap: { enabled: false },
@@ -85,12 +84,14 @@
       scrollBeyondLastLine: false,
       wordWrap: 'on'
     });
+    sizeLineNumberGutter();
     if (viewState) editor.restoreViewState(viewState);
     const position = editor.getPosition();
     if (position) onPosition(position.lineNumber, position.column);
     cursorSubscription = editor.onDidChangeCursorPosition(({ position }) => onPosition(position.lineNumber, position.column));
 
     subscription = editor.onDidChangeModelContent((event) => {
+      sizeLineNumberGutter();
       const next = editor?.getValue() ?? '';
       if (next !== value) value = next;
       if (vimCommandMode || event.isFlush) return;
@@ -194,6 +195,16 @@
       tabCompletion: vimCommandMode ? 'off' : 'on'
     });
     if (vimCommandMode) editor.trigger('catabase', 'hideSuggestWidget', {});
+  }
+
+  function sizeLineNumberGutter() {
+    const model = editor?.getModel();
+    if (!editor || !model) return;
+    // Monaco otherwise uses the entire gutter for digits as the document grows.
+    const lineNumbersMinChars = String(model.getLineCount()).length + 2;
+    if (editor.getOption(monaco.editor.EditorOption.lineNumbersMinChars) !== lineNumbersMinChars) {
+      editor.updateOptions({ lineNumbersMinChars });
+    }
   }
 
   function disposeVimMode() {
