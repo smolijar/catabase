@@ -4,12 +4,15 @@ use std::{
     time::Instant,
 };
 
+use bytes::BytesMut;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use tokio_postgres::types::{Format, IsNull, Kind, ToSql, Type, to_sql_checked};
+use uuid::Uuid;
 
 use crate::{
-    CoreError, PgClient, QueryResult, RowKey, StatementObserver, pg::row_to_json,
-    row_keys::load_row_keys,
+    ColumnMeta, CommitMode, CoreError, PgClient, QueryResult, RowKey, StatementObserver,
+    pg::row_to_json, row_keys::load_row_keys,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -35,18 +38,155 @@ pub struct ApplyUpdatesResult {
     pub default_values: Vec<Option<Value>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditContext {
+    pub connection_id: String,
+    pub connection_updated_at: String,
+    pub transaction_id: Option<String>,
+    pub commit_mode: CommitMode,
+}
+
+impl EditContext {
+    fn opens_transaction(&self) -> bool {
+        self.transaction_id.is_none() && self.commit_mode.opens_transaction(true)
+    }
+
+    fn in_transaction(&self) -> bool {
+        self.transaction_id.is_some() || self.opens_transaction()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RowUpdatePreview {
+    pub context: EditContext,
+    pub statements: Vec<String>,
+    id: Uuid,
+    // A replacement table or column can have the same name and generate identical SQL.
+    source: HashMap<String, (u32, i16, u32)>,
+}
+
+struct EditBoundary {
+    savepoint: String,
+    begin: String,
+    finish: String,
+}
+
+impl EditBoundary {
+    fn new(in_transaction: bool, id: Uuid) -> Self {
+        let savepoint = format!("catabase_edit_{}", id.simple());
+        let (begin, finish) = if in_transaction {
+            (
+                format!("SAVEPOINT {savepoint}"),
+                format!("RELEASE SAVEPOINT {savepoint}"),
+            )
+        } else {
+            ("BEGIN".into(), "COMMIT".into())
+        };
+        Self {
+            savepoint,
+            begin,
+            finish,
+        }
+    }
+}
+
+fn check_batch_size(updates: &[RowUpdate]) -> Result<(), CoreError> {
+    if updates.is_empty() || updates.len() > 1000 {
+        return Err(CoreError::message(
+            "Apply between 1 and 1,000 row changes at a time.",
+        ));
+    }
+    Ok(())
+}
+
+fn stale_preview() -> CoreError {
+    CoreError::message(
+        "The edits or source metadata changed since review. Refresh the result and review the changes again. No rows were updated.",
+    )
+}
+
+/// Reviewing a result needs no database calls, even inside a user transaction.
+/// Apply independently rebuilds each statement from the live catalog.
+pub fn preview_row_updates(
+    updates: &[RowUpdate],
+    columns: &[ColumnMeta],
+    key: &RowKey,
+    context: EditContext,
+) -> Result<RowUpdatePreview, CoreError> {
+    check_batch_size(updates)?;
+    let referenced = updates
+        .iter()
+        .flat_map(|update| {
+            update
+                .original
+                .keys()
+                .chain(update.values.keys())
+                .chain(&update.default_columns)
+        })
+        .collect::<BTreeSet<_>>();
+    let mut source = HashMap::new();
+    let mut metadata = HashMap::new();
+    for column in columns {
+        if column.table_schema.as_ref() != Some(&key.schema)
+            || column.table_name.as_ref() != Some(&key.table)
+        {
+            continue;
+        }
+        let (Some(name), Some(oid), Some(number)) =
+            (&column.source_name, column.table_oid, column.column_id)
+        else {
+            continue;
+        };
+        if !referenced.contains(name) {
+            continue;
+        }
+        if source
+            .insert(name.clone(), (oid, number, column.type_oid))
+            .is_some()
+        {
+            return Err(stale_preview());
+        }
+        metadata.insert(
+            name.clone(),
+            EditableColumn {
+                generated: column.generated,
+                ty: Type::from_oid(column.type_oid),
+            },
+        );
+    }
+    let id = Uuid::new_v4();
+    let boundary = EditBoundary::new(context.in_transaction(), id);
+    let mut statements = Vec::new();
+    if context.opens_transaction() {
+        // The workspace opens a held transaction before the edit savepoint.
+        statements.push("BEGIN".into());
+    }
+    statements.push(boundary.begin);
+    for update in updates {
+        let prepared = build_update_sql(update, &metadata, std::slice::from_ref(key))?;
+        statements.push(render_update_sql(&prepared));
+    }
+    statements.push(boundary.finish);
+    Ok(RowUpdatePreview {
+        context,
+        statements,
+        id,
+        source,
+    })
+}
+
 #[derive(Clone, Debug)]
 struct EditableColumn {
     generated: bool,
-    json_type: Option<&'static str>,
-    array: bool,
+    ty: Option<Type>,
 }
 
 #[derive(Debug)]
 struct PreparedUpdate {
     sql: String,
-    json_parameters: Vec<Option<String>>,
-    original: Map<String, Value>,
+    parameters: Vec<EditParameter>,
 }
 
 /// Apply a batch atomically. An existing user transaction is preserved with a
@@ -67,32 +207,92 @@ pub async fn apply_row_updates_observed(
     cancelled: &AtomicBool,
     observer: Option<&dyn StatementObserver>,
 ) -> Result<ApplyUpdatesResult, CoreError> {
-    if updates.is_empty() || updates.len() > 1000 {
-        return Err(CoreError::message(
-            "Apply between 1 and 1,000 row changes at a time.",
-        ));
+    apply_updates(client, updates, in_transaction, cancelled, observer, None).await
+}
+
+pub struct ReviewedUpdates<'a> {
+    preview: &'a RowUpdatePreview,
+    updates: &'a [RowUpdate],
+}
+
+impl RowUpdatePreview {
+    pub fn validate<'a>(
+        &'a self,
+        current: &EditContext,
+        updates: &'a [RowUpdate],
+    ) -> Result<ReviewedUpdates<'a>, CoreError> {
+        check_batch_size(updates)?;
+        if &self.context != current {
+            return Err(CoreError::message(
+                "The connection or transaction changed since review. Review the changes again.",
+            ));
+        }
+        let boundary = EditBoundary::new(current.in_transaction(), self.id);
+        let first = usize::from(current.opens_transaction());
+        if self.statements.len() != first + updates.len() + 2
+            || (first == 1 && self.statements[0] != "BEGIN")
+            || self.statements[first] != boundary.begin
+            || self.statements.last() != Some(&boundary.finish)
+        {
+            return Err(stale_preview());
+        }
+        Ok(ReviewedUpdates {
+            preview: self,
+            updates,
+        })
     }
+}
+
+impl ReviewedUpdates<'_> {
+    pub async fn apply(
+        &self,
+        client: &PgClient,
+        in_transaction: bool,
+        cancelled: &AtomicBool,
+        observer: Option<&dyn StatementObserver>,
+    ) -> Result<ApplyUpdatesResult, CoreError> {
+        if self.preview.context.in_transaction() != in_transaction {
+            return Err(stale_preview());
+        }
+        apply_updates(
+            client,
+            self.updates,
+            in_transaction,
+            cancelled,
+            observer,
+            Some(self.preview),
+        )
+        .await
+    }
+}
+
+async fn apply_updates(
+    client: &PgClient,
+    updates: &[RowUpdate],
+    in_transaction: bool,
+    cancelled: &AtomicBool,
+    observer: Option<&dyn StatementObserver>,
+    preview: Option<&RowUpdatePreview>,
+) -> Result<ApplyUpdatesResult, CoreError> {
+    check_batch_size(updates)?;
     check_cancelled(cancelled)?;
-    let savepoint = format!("catabase_edit_{}", uuid::Uuid::new_v4().simple());
-    let begin = if in_transaction {
-        format!("SAVEPOINT {savepoint}")
-    } else {
-        "BEGIN".to_string()
-    };
+    let EditBoundary {
+        savepoint,
+        begin,
+        finish,
+    } = EditBoundary::new(
+        in_transaction,
+        preview.map_or_else(Uuid::new_v4, |preview| preview.id),
+    );
     execute_control(client, &begin, observer).await?;
 
-    let outcome = apply_batch(client, updates, cancelled, observer).await;
+    let outcome = apply_batch(client, updates, cancelled, observer, preview).await;
     match outcome {
         Ok(default_values) => {
             if let Err(error) = check_cancelled(cancelled) {
                 rollback(client, in_transaction, &savepoint, observer).await?;
                 return Err(error);
             }
-            let finish = if in_transaction {
-                format!("RELEASE SAVEPOINT {savepoint}")
-            } else {
-                "COMMIT".to_string()
-            };
             if let Err(error) = execute_control(client, &finish, observer).await {
                 rollback(client, in_transaction, &savepoint, observer).await?;
                 return Err(error);
@@ -164,22 +364,22 @@ async fn apply_batch(
     updates: &[RowUpdate],
     cancelled: &AtomicBool,
     observer: Option<&dyn StatementObserver>,
+    preview: Option<&RowUpdatePreview>,
 ) -> Result<Vec<Option<Value>>, CoreError> {
     let mut tables = HashMap::new();
-    let mut default_values = Vec::with_capacity(updates.len());
+    // Validate the entire batch before executing even the first UPDATE. A
+    // rollback cannot undo all trigger side effects (e.g. sequence advances).
+    let mut batch = Vec::with_capacity(updates.len());
     for (index, update) in updates.iter().enumerate() {
         check_cancelled(cancelled)?;
         let table_key = (update.schema.clone(), update.table.clone());
         if !tables.contains_key(&table_key) {
             let rows = client
                 .query(
-                    "SELECT a.attname, a.attgenerated <> '',
-                 a.atttypid = 'pg_catalog.json'::regtype, a.atttypid = 'pg_catalog.jsonb'::regtype, c.oid,
-                 t.typelem <> 0 AND t.typlen = -1
+                    "SELECT a.attname, a.attgenerated <> '', c.oid, a.attnum, a.atttypid
                  FROM pg_class c
                  JOIN pg_namespace n ON n.oid = c.relnamespace
                  JOIN pg_attribute a ON a.attrelid = c.oid
-                 JOIN pg_type t ON t.oid = a.atttypid
                  WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p')
                    AND a.attnum > 0 AND NOT a.attisdropped",
                     &[&update.schema, &update.table],
@@ -187,10 +387,28 @@ async fn apply_batch(
                 .await?;
             let table_oids = rows
                 .first()
-                .map(|row| row.get::<_, u32>(4))
+                .map(|row| row.get::<_, u32>(2))
                 .into_iter()
                 .collect::<Vec<_>>();
             let keys = load_row_keys(client, &table_oids).await?;
+            if let Some(preview) = preview {
+                let live = rows
+                    .iter()
+                    .map(|row| {
+                        (
+                            row.get::<_, String>(0),
+                            (row.get(2), row.get(3), row.get(4)),
+                        )
+                    })
+                    .collect::<HashMap<_, _>>();
+                if preview
+                    .source
+                    .iter()
+                    .any(|(name, identity)| live.get(name) != Some(identity))
+                {
+                    return Err(stale_preview());
+                }
+            }
             let columns = rows
                 .into_iter()
                 .map(|row| {
@@ -198,14 +416,7 @@ async fn apply_batch(
                         row.get::<_, String>(0),
                         EditableColumn {
                             generated: row.get(1),
-                            array: row.get(5),
-                            json_type: if row.get(2) {
-                                Some("json")
-                            } else if row.get(3) {
-                                Some("jsonb")
-                            } else {
-                                None
-                            },
+                            ty: Type::from_oid(row.get(4)),
                         },
                     )
                 })
@@ -214,18 +425,24 @@ async fn apply_batch(
         }
         let (columns, keys) = &tables[&table_key];
         let prepared = build_update_sql(update, columns, keys)?;
+        let history_sql = render_update_sql(&prepared);
+        if let Some(preview) = preview {
+            let first_update = 1 + usize::from(preview.context.opens_transaction());
+            if preview.statements.get(first_update + index) != Some(&history_sql) {
+                return Err(stale_preview());
+            }
+        }
+        batch.push((update, prepared, history_sql));
+    }
+
+    let mut default_values = Vec::with_capacity(updates.len());
+    for (index, (update, prepared, history_sql)) in batch.into_iter().enumerate() {
         check_cancelled(cancelled)?;
-        let values = Value::Object(update.values.clone());
-        let original = Value::Object(prepared.original.clone());
-        let mut parameters: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
-            vec![&values, &original];
-        parameters.extend(
-            prepared
-                .json_parameters
-                .iter()
-                .map(|value| value as &(dyn tokio_postgres::types::ToSql + Sync)),
-        );
-        let history_sql = render_update_sql(&prepared, update);
+        let parameters = prepared
+            .parameters
+            .iter()
+            .map(|value| value as &(dyn ToSql + Sync))
+            .collect::<Vec<_>>();
         if let Some(observer) = observer {
             observer.started(&history_sql);
         }
@@ -333,94 +550,157 @@ fn build_update_sql(
         quote_ident(&update.schema),
         quote_ident(&update.table)
     );
-    let mut json_parameters = Vec::new();
+    let mut parameters = Vec::new();
+    let mut bind = |name: &str, value: &Value| {
+        parameters.push(EditParameter::new(value, columns[name].ty.as_ref()));
+        format!("${}", parameters.len())
+    };
     let assignments = changed
-        .into_iter()
-        .map(|name| {
-            let quoted = quote_ident(name);
-            if defaults.contains(name) {
-                format!("{quoted} = DEFAULT")
-            } else if let Some(json_type) = columns[name].json_type {
-                json_parameters.push(json_parameter(&update.values[name]));
-                format!(
-                    "{quoted} = (${}::text)::{json_type}",
-                    json_parameters.len() + 2
-                )
+        .iter()
+        .map(|&name| {
+            let value = if defaults.contains(name) {
+                "DEFAULT".into()
             } else {
-                format!("{quoted} = new_values.{quoted}")
-            }
+                bind(name, &update.values[name])
+            };
+            format!("{} = {value}", quote_ident(name))
         })
         .collect::<Vec<_>>()
-        .join(", ");
-    let mut predicate_names = key.columns.iter().collect::<BTreeSet<_>>();
-    if !update.overwrite_changed_cells {
-        predicate_names.extend(update.values.keys());
-        predicate_names.extend(defaults.iter().copied());
-    }
-    let predicates = predicate_names.iter().map(|name| {
+        .join(",\n    ");
+
+    // Put the key first, using its original value even when the key itself changes.
+    let mut predicates = Vec::new();
+    for name in &key.columns {
         let quoted = quote_ident(name);
-        let is_key = key.columns.contains(name);
-        if is_key && update.original[*name].is_null() {
-            return format!("target.{quoted} IS NULL");
-        }
-        if let Some(json_type) = columns[*name].json_type {
-            json_parameters.push(json_parameter(&update.original[*name]));
-            if is_key {
-                return format!("target.{quoted} = (${}::text)::{json_type}", json_parameters.len() + 2);
-            }
-            return format!("to_jsonb(target.{quoted}) IS NOT DISTINCT FROM to_jsonb((${}::text)::{json_type})", json_parameters.len() + 2);
-        }
-        // Key comparisons retain their indexable native types. Only edited
-        // non-key cells need an optimistic stale-value check.
-        if is_key {
-            format!("target.{quoted} = original_values.{quoted}")
-        } else if columns[*name].array {
-            // JSON conversion omits array lower bounds. Check dimensions too
-            // so a concurrent change of bounds cannot be overwritten silently.
-            format!("(array_dims(target.{quoted}) IS NOT DISTINCT FROM array_dims(original_values.{quoted}) AND to_jsonb(target.{quoted}) IS NOT DISTINCT FROM to_jsonb(original_values.{quoted}))")
+        let original = &update.original[name];
+        predicates.push(if original.is_null() {
+            format!("{quoted} IS NULL")
         } else {
-            format!("to_jsonb(target.{quoted}) IS NOT DISTINCT FROM to_jsonb(original_values.{quoted})")
+            format!("{quoted} = {}", bind(name, original))
+        });
+    }
+    if !update.overwrite_changed_cells {
+        for name in changed {
+            if key.columns.contains(name) {
+                continue;
+            }
+            let quoted = quote_ident(name);
+            // PostgreSQL json has no equality operator. All other editable
+            // types compare directly, including arrays with nonstandard bounds.
+            let column = match columns[name].ty {
+                Some(Type::JSON) => format!("{quoted}::jsonb"),
+                Some(Type::JSON_ARRAY) => format!("{quoted}::jsonb[]"),
+                _ => quoted,
+            };
+            let original = bind(name, &update.original[name]);
+            predicates.push(format!("{column} IS NOT DISTINCT FROM {original}"));
         }
-    }).collect::<Vec<_>>().join(" AND ");
-    let mut sql = format!(
-        "UPDATE {table} AS target SET {assignments} FROM jsonb_populate_record(NULL::{table}, $1::jsonb) AS new_values, jsonb_populate_record(NULL::{table}, $2::jsonb) AS original_values WHERE {predicates}"
-    );
+    }
+    let predicates = predicates.join("\n  AND ");
+    let mut sql = format!("UPDATE {table}\nSET {assignments}\nWHERE {predicates}");
     if !defaults.is_empty() {
         let returning = defaults
             .into_iter()
-            .map(|name| format!("target.{}", quote_ident(name)))
+            .map(|name| quote_ident(name))
             .collect::<Vec<_>>();
-        sql.push_str(&format!(" RETURNING {}", returning.join(", ")));
+        sql.push_str(&format!("\nRETURNING {}", returning.join(", ")));
     }
-    Ok(PreparedUpdate {
-        sql,
-        json_parameters,
-        original: predicate_names
-            .into_iter()
-            .map(|name| (name.clone(), update.original[name].clone()))
-            .collect(),
-    })
+    Ok(PreparedUpdate { sql, parameters })
 }
 
-fn json_parameter(value: &Value) -> Option<String> {
-    match value {
-        Value::Null => None,
-        Value::String(raw) => Some(raw.clone()),
-        value => Some(value.to_string()),
+#[derive(Debug, PartialEq)]
+enum EditParameter {
+    Null,
+    Boolean(bool),
+    Integer(i64),
+    Text(String),
+}
+
+impl EditParameter {
+    fn new(value: &Value, ty: Option<&Type>) -> Self {
+        if value.is_null() {
+            return Self::Null;
+        }
+        if ty == Some(&Type::BOOL)
+            && let Some(b) = value.as_bool()
+        {
+            return Self::Boolean(b);
+        }
+        if matches!(ty, Some(&Type::INT2 | &Type::INT4 | &Type::INT8))
+            && let Some(n) = value.as_i64().or_else(|| value.as_str()?.parse().ok())
+        {
+            return Self::Integer(n);
+        }
+        Self::Text(match value {
+            // The editor already supplies lossless PostgreSQL array literals.
+            // Core callers can also provide arrays of individual values.
+            Value::Array(values) if matches!(ty.map(Type::kind), Some(Kind::Array(_))) => {
+                array_input(values)
+            }
+            Value::String(raw) => raw.clone(),
+            other => other.to_string(),
+        })
+    }
+
+    fn literal(&self) -> String {
+        match self {
+            Self::Null => "NULL".into(),
+            Self::Boolean(value) => value.to_string(),
+            Self::Integer(value) => value.to_string(),
+            Self::Text(value) => format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''")),
+        }
     }
 }
 
-/// Render the *actual* parameterized update for history/replay, including JSON
-/// and arrays. Only generated placeholders outside quoted identifiers are
-/// replaced; a value or identifier containing "$1" is never reinterpreted.
-fn render_update_sql(prepared: &PreparedUpdate, update: &RowUpdate) -> String {
-    let parameters = [
-        Some(Value::Object(update.values.clone()).to_string()),
-        Some(Value::Object(prepared.original.clone()).to_string()),
-    ]
-    .into_iter()
-    .chain(prepared.json_parameters.iter().cloned())
-    .collect::<Vec<_>>();
+// Use PostgreSQL's text *wire format*. Each placeholder still has its own
+// inferred SQL type. PostgreSQL parses enums, exact numerics, dates, arrays
+// and JSON with their native input functions, without interpolating SQL.
+impl ToSql for EditParameter {
+    fn to_sql(
+        &self,
+        _: &Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        match self {
+            Self::Null => return Ok(IsNull::Yes),
+            Self::Boolean(value) => out.extend_from_slice(if *value { b"true" } else { b"false" }),
+            Self::Integer(value) => out.extend_from_slice(value.to_string().as_bytes()),
+            Self::Text(value) => out.extend_from_slice(value.as_bytes()),
+        }
+        Ok(IsNull::No)
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+
+    fn encode_format(&self, _: &Type) -> Format {
+        Format::Text
+    }
+
+    to_sql_checked!();
+}
+
+fn array_input(values: &[Value]) -> String {
+    let elements = values
+        .iter()
+        .map(|value| match value {
+            Value::Null => "NULL".into(),
+            Value::Array(nested) => array_input(nested),
+            _ => {
+                let text = value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned);
+                format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+            }
+        })
+        .collect::<Vec<_>>();
+    format!("{{{}}}", elements.join(","))
+}
+
+/// Render only generated placeholders. A value or quoted identifier containing
+/// "$1" is never reinterpreted, and the result is never used for binding.
+fn render_update_sql(prepared: &PreparedUpdate) -> String {
     let mut output = String::new();
     let mut chars = prepared.sql.chars().peekable();
     let mut quoted = false;
@@ -433,14 +713,8 @@ fn render_update_sql(prepared: &PreparedUpdate, update: &RowUpdate) -> String {
             while chars.peek().is_some_and(char::is_ascii_digit) {
                 digits.push(chars.next().unwrap());
             }
-            let value = &parameters[digits.parse::<usize>().unwrap() - 1];
-            match value {
-                Some(value) => output.push_str(&format!(
-                    "E'{}'",
-                    value.replace('\\', "\\\\").replace('\'', "''")
-                )),
-                None => output.push_str("NULL"),
-            }
+            let value = &prepared.parameters[digits.parse::<usize>().unwrap() - 1];
+            output.push_str(&value.literal());
         } else {
             output.push(ch);
         }
@@ -470,8 +744,11 @@ mod tests {
                 name.to_string(),
                 EditableColumn {
                     generated,
-                    json_type: None,
-                    array: false,
+                    ty: Some(match name {
+                        "id" => Type::INT8,
+                        "tenant_id" => Type::INT4,
+                        _ => Type::TEXT,
+                    }),
                 },
             )
         })
@@ -507,19 +784,81 @@ mod tests {
     }
 
     #[test]
+    fn smart_review_binds_the_update_and_savepoint_to_the_reviewed_session() {
+        let edits = [update()];
+        let key = &keys()[0];
+        let projection = [
+            ("id", Type::INT8),
+            ("tenant_id", Type::INT4),
+            ("note", Type::TEXT),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, ty))| ColumnMeta {
+            name: name.into(),
+            source_name: Some(name.into()),
+            type_oid: ty.oid(),
+            type_name: ty.name().into(),
+            is_enum: false,
+            table_oid: Some(42),
+            table_schema: Some(key.schema.clone()),
+            table_name: Some(key.table.clone()),
+            column_id: Some(index as i16 + 1),
+            nullable: Some(name == "note"),
+            generated: false,
+            primary_key: name != "note",
+        })
+        .collect::<Vec<_>>();
+        let context = EditContext {
+            connection_id: "local".into(),
+            connection_updated_at: "v1".into(),
+            transaction_id: None,
+            commit_mode: CommitMode::Smart,
+        };
+        let mut preview = preview_row_updates(&edits, &projection, key, context.clone()).unwrap();
+        let prepared = build_update_sql(&edits[0], &columns(), &keys()).unwrap();
+        let sql = &preview.statements;
+        assert_eq!(sql.len(), 4);
+        assert_eq!(sql[0], "BEGIN");
+        assert!(sql[1].starts_with("SAVEPOINT catabase_edit_"));
+        assert_eq!(sql[2], render_update_sql(&prepared));
+        assert_eq!(sql[3], format!("RELEASE {}", sql[1]));
+        assert!(preview.validate(&context, &edits).is_ok());
+
+        for changed in [
+            EditContext {
+                connection_id: "other".into(),
+                ..context.clone()
+            },
+            EditContext {
+                connection_updated_at: "v2".into(),
+                ..context.clone()
+            },
+            EditContext {
+                transaction_id: Some("new".into()),
+                ..context.clone()
+            },
+            EditContext {
+                commit_mode: CommitMode::Auto,
+                ..context.clone()
+            },
+        ] {
+            assert!(preview.validate(&changed, &edits).is_err());
+        }
+        preview.statements[3] = "COMMIT".into();
+        assert!(preview.validate(&context, &edits).is_err());
+    }
+
+    #[test]
     fn default_assignment_is_guarded_and_returns_the_value() {
         let mut edit = update();
         edit.values.clear();
         edit.default_columns = vec!["note".into()];
         let prepared = build_update_sql(&edit, &columns(), &keys()).unwrap();
         assert!(prepared.sql.contains("SET \"note\" = DEFAULT"));
-        assert!(
-            prepared
-                .sql
-                .contains("to_jsonb(target.\"note\") IS NOT DISTINCT FROM")
-        );
-        assert!(prepared.sql.ends_with("RETURNING target.\"note\""));
-        assert_eq!(prepared.original["note"], Value::Null);
+        assert!(prepared.sql.contains("\"note\" IS NOT DISTINCT FROM $3"));
+        assert!(prepared.sql.ends_with("RETURNING \"note\""));
+        assert_eq!(prepared.parameters[2], EditParameter::Null);
 
         edit.original.remove("note");
         assert!(build_update_sql(&edit, &columns(), &keys()).is_err());
@@ -535,30 +874,38 @@ mod tests {
     #[test]
     fn history_rendering_preserves_parameter_values_and_dollar_identifiers() {
         let prepared = PreparedUpdate {
-            sql: "UPDATE \"t$1\" SET \"a\"\"$2\" = $3, b = $4 FROM jsonb_populate_record(NULL::\"t$1\", $1::jsonb) v WHERE v.id = ($2::jsonb)->>'id'".into(),
-            original: serde_json::json!({"id": "x$1"}).as_object().unwrap().clone(),
-            json_parameters: vec![Some("$2\\'injected".into()), None],
+            sql: "UPDATE \"t$1\" SET \"a\"\"$2\" = $1, b = $2 WHERE id = $3".into(),
+            parameters: vec![
+                EditParameter::Text("$2\\'injected".into()),
+                EditParameter::Null,
+                EditParameter::Text("x$1".into()),
+            ],
         };
-        let sql = render_update_sql(&prepared, &update());
-        assert!(sql.contains("UPDATE \"t$1\" SET \"a\"\"$2\" = E'$2\\\\''injected', b = NULL"));
-        assert!(sql.contains("E'{\"id\":\"x$1\"}'::jsonb"));
-        assert!(sql.contains("DROP TABLE orders")); // safely inside the JSON literal
+        assert_eq!(
+            render_update_sql(&prepared),
+            "UPDATE \"t$1\" SET \"a\"\"$2\" = E'$2\\\\''injected', b = NULL WHERE id = E'x$1'"
+        );
     }
 
     #[test]
     fn update_sql_keeps_values_parameterized_and_identifiers_quoted() {
-        let sql = build_update_sql(&update(), &columns(), &keys())
-            .unwrap()
-            .sql;
-        assert!(sql.starts_with("UPDATE \"odd\"\"schema\".\"orders\""));
-        assert!(!sql.contains("DROP TABLE"));
-        assert!(!sql.contains("9223372036854775807"));
-        assert!(sql.contains("$1::jsonb"));
-        assert!(sql.contains("$2::jsonb"));
-        assert!(sql.contains("target.\"id\" = original_values.\"id\""));
-        assert!(sql.contains(
-            "to_jsonb(target.\"note\") IS NOT DISTINCT FROM to_jsonb(original_values.\"note\")"
-        ));
+        let prepared = build_update_sql(&update(), &columns(), &keys()).unwrap();
+        assert_eq!(
+            prepared.sql,
+            r#"UPDATE "odd""schema"."orders"
+SET "note" = $1
+WHERE "id" = $2
+  AND "tenant_id" = $3
+  AND "note" IS NOT DISTINCT FROM $4"#
+        );
+        assert_eq!(
+            render_update_sql(&prepared),
+            r#"UPDATE "odd""schema"."orders"
+SET "note" = E'''; DROP TABLE orders; --'
+WHERE "id" = 9223372036854775807
+  AND "tenant_id" = 7
+  AND "note" IS NOT DISTINCT FROM NULL"#
+        );
     }
 
     #[test]
@@ -604,8 +951,7 @@ mod tests {
             "payload".into(),
             EditableColumn {
                 generated: false,
-                json_type: Some("jsonb"),
-                array: false,
+                ty: Some(Type::JSONB),
             },
         );
         let mut row = update();
@@ -615,35 +961,34 @@ mod tests {
         row.original
             .insert("payload".into(), Value::String("null".into()));
         let prepared = build_update_sql(&row, &metadata, &keys()).unwrap();
-        assert!(prepared.sql.contains("\"payload\" = ($3::text)::jsonb"));
-        assert!(prepared.sql.contains("to_jsonb(($4::text)::jsonb)"));
-        assert_eq!(
-            prepared.json_parameters,
-            vec![Some(raw.into()), Some("null".into())]
-        );
+        assert!(prepared.sql.contains("\"payload\" = $2"));
+        assert!(prepared.sql.contains("\"payload\" IS NOT DISTINCT FROM $6"));
+        assert_eq!(prepared.parameters[1], EditParameter::Text(raw.into()));
+        assert_eq!(prepared.parameters[5], EditParameter::Text("null".into()));
         row.values.insert("payload".into(), Value::Null);
         assert_eq!(
             build_update_sql(&row, &metadata, &keys())
                 .unwrap()
-                .json_parameters[0],
-            None
+                .parameters[1],
+            EditParameter::Null
         );
     }
 
     #[test]
     fn ignores_unmodified_columns_but_guards_every_changed_cell() {
         let mut row = update();
-        // This value must not be fed into jsonb_populate_record or the WHERE.
+        // This value must not become a bound parameter or a predicate.
         row.original
             .insert("calculated".into(), json!("<unsupported>"));
         let prepared = build_update_sql(&row, &columns(), &keys()).unwrap();
         assert!(!prepared.sql.contains("calculated"));
-        assert!(!prepared.original.contains_key("calculated"));
-        assert_eq!(prepared.original.len(), 3);
+        assert!(!render_update_sql(&prepared).contains("<unsupported>"));
+        assert_eq!(prepared.parameters.len(), 4);
         row.values.insert("id".into(), json!("42"));
         let prepared = build_update_sql(&row, &columns(), &keys()).unwrap();
-        assert_eq!(prepared.original["id"], "9223372036854775807");
-        assert_eq!(prepared.sql.matches("target.\"id\"").count(), 1);
+        assert_eq!(prepared.parameters[0], EditParameter::Integer(42));
+        assert_eq!(prepared.parameters[2], EditParameter::Integer(i64::MAX));
+        assert_eq!(prepared.sql.matches("\"id\"").count(), 2);
         row.original.remove("note");
         assert!(
             build_update_sql(&row, &columns(), &keys())
@@ -664,15 +1009,15 @@ mod tests {
         assert!(build_update_sql(&row, &columns(), &[key.clone()]).is_err());
         key.nulls_not_distinct = true;
         let prepared = build_update_sql(&row, &columns(), &[key.clone()]).unwrap();
-        assert!(prepared.sql.contains("target.\"note\" IS NULL"));
-        assert!(!prepared.sql.contains("target.\"id\""));
+        assert!(prepared.sql.contains("\"note\" IS NULL"));
+        assert!(!prepared.sql.contains("\"id\""));
         row.original.insert("note".into(), json!("unique value"));
         key.nulls_not_distinct = false;
         assert!(
             build_update_sql(&row, &columns(), &[key.clone()])
                 .unwrap()
                 .sql
-                .contains("target.\"note\" = original_values.\"note\"")
+                .contains("WHERE \"note\" = $2")
         );
         key.table = "other".into();
         assert!(build_update_sql(&row, &columns(), &[key]).is_err());

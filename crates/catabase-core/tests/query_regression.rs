@@ -5,9 +5,11 @@ use std::{
 };
 
 use catabase_core::{
-    ConnectionFields, CoreError, PgClient, QueryResult, QueryStage, ReflectionCache, RowUpdate,
-    StatementHistory, StatementObserver, Storage, apply_row_updates, connect_client,
-    execute_on_client_observed, sql::result_count_sql,
+    CommitMode, ConnectionFields, CoreError, PgClient, QueryResult, QueryStage, ReflectionCache,
+    RowUpdate, StatementHistory, StatementObserver, Storage, apply_row_updates, connect_client,
+    execute_on_client_observed,
+    row_updates::{EditContext, RowUpdatePreview, preview_row_updates},
+    sql::result_count_sql,
 };
 use serde_json::json;
 
@@ -34,6 +36,291 @@ async fn fixture_client() -> Result<PgClient, Box<dyn Error>> {
         ..ConnectionFields::default()
     };
     Ok(connect_client(&fields).await?)
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable PostgreSQL fixture in docs/development.md"]
+async fn reviewed_sql_matches_history_and_rejects_changes_before_the_first_write()
+-> Result<(), Box<dyn Error>> {
+    let client = fixture_client().await?;
+    client.batch_execute(
+        "CREATE TEMP TABLE features (id int PRIMARY KEY, deployed bool, note text DEFAULT 'reset',
+                                    tags text[], config jsonb);
+         INSERT INTO features(id, deployed, tags, config, note)
+         SELECT n, true, ARRAY['old'], '{}'::jsonb, NULL FROM generate_series(73, 74) n;
+         CREATE TEMP SEQUENCE writes;
+         CREATE FUNCTION pg_temp.track_write() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM nextval('pg_temp.writes'); RETURN NEW; END $$;
+         CREATE TRIGGER count_writes AFTER UPDATE ON features FOR EACH ROW EXECUTE FUNCTION pg_temp.track_write();"
+    ).await?;
+    let result = execute_on_client_observed(
+        &client,
+        "SELECT id, deployed AS enabled, note, tags, config FROM features ORDER BY id",
+        0,
+        200,
+        None,
+        &ReflectionCache::default(),
+        None,
+    )
+    .await?;
+    let key = &result.row_keys[0];
+    let context = EditContext {
+        connection_id: "fixture".into(),
+        connection_updated_at: "revision".into(),
+        transaction_id: None,
+        commit_mode: CommitMode::Auto,
+    };
+    let mut updates = [73, 74].map(|id| RowUpdate {
+        schema: key.schema.clone(),
+        table: key.table.clone(),
+        key_columns: key.columns.clone(),
+        values: json!({"deployed":false}).as_object().unwrap().clone(),
+        original: json!({"id":id, "deployed":true})
+            .as_object()
+            .unwrap()
+            .clone(),
+        default_columns: vec![],
+        overwrite_changed_cells: false,
+    });
+    updates[1].values.insert(
+        "config".into(),
+        json!(r#"{"dollar":"$1's","big":9007199254740993}"#),
+    );
+    updates[1].values.insert("tags".into(), json!("{new}"));
+    updates[1].default_columns.push("note".into());
+    for column in ["config", "tags", "note"] {
+        updates[1]
+            .original
+            .insert(column.into(), result.rows[1][column].clone());
+    }
+    let review = preview_row_updates(&updates, &result.columns, key, context.clone())?;
+    // Simulate the webview round trip. Only the server-built parameterized
+    // statements may run, even if a later row in the review is stale.
+    let review: RowUpdatePreview = serde_json::from_value(serde_json::to_value(review)?)?;
+    assert_eq!(review.statements[0], "BEGIN");
+    assert_eq!(
+        review.statements[1],
+        format!(
+            r#"UPDATE "{}"."features"
+SET "deployed" = false
+WHERE "id" = 73
+  AND "deployed" IS NOT DISTINCT FROM true"#,
+            key.schema
+        )
+    );
+    assert!(review.statements[2].contains(r#""tags" IS NOT DISTINCT FROM"#));
+    assert!(review.statements[2].contains("RETURNING \"note\""));
+    assert!(!review.statements[2].contains("jsonb_populate_record"));
+    assert_eq!(review.statements[3], "COMMIT");
+    let mut stale = updates.clone();
+    stale[1].overwrite_changed_cells = true;
+    let cancelled = AtomicBool::new(false);
+    let error = review
+        .validate(&context, &stale)?
+        .apply(&client, false, &cancelled, None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("review"));
+    // Sequence increments survive rollback, so this also detects a partial attempt.
+    assert!(
+        !client
+            .query_one("SELECT is_called FROM pg_temp.writes", &[])
+            .await?
+            .get::<_, bool>(0)
+    );
+
+    let storage = Storage::in_memory()?;
+    let notify = |saved: Result<(), CoreError>| saved.unwrap();
+    let history = StatementHistory::new(&storage, "fixture", &notify);
+    let applied = review
+        .validate(&context, &updates)?
+        .apply(&client, false, &cancelled, Some(&history))
+        .await?;
+    assert_eq!(applied.updated_rows, 2);
+    assert_eq!(applied.default_values[1].as_ref().unwrap()["note"], "reset");
+    let entries = storage.history_page(None, 0, 10)?.entries;
+    assert!(
+        entries
+            .iter()
+            .rev()
+            .map(|entry| &entry.query)
+            .eq(&review.statements)
+    );
+    let row = client
+        .query_one(
+            "SELECT deployed, config->>'big', tags[1] FROM features WHERE id = 74",
+            &[],
+        )
+        .await?;
+    assert!(!row.get::<_, bool>(0));
+    assert_eq!(row.get::<_, String>(1), "9007199254740993");
+    assert_eq!(row.get::<_, String>(2), "new");
+
+    client.batch_execute("BEGIN").await?;
+    let context = EditContext {
+        transaction_id: Some("held".into()),
+        ..context
+    };
+    let review = preview_row_updates(&stale[1..], &result.columns, key, context.clone())?;
+    assert!(review.statements[0].starts_with("SAVEPOINT "));
+    assert_eq!(
+        review.statements[2],
+        format!("RELEASE {}", review.statements[0])
+    );
+    assert!(!review.statements[1].contains("IS NOT DISTINCT FROM"));
+    review
+        .validate(&context, &stale[1..])?
+        .apply(&client, true, &cancelled, Some(&history))
+        .await?;
+    let entries = storage.history_page(None, 0, 3)?.entries;
+    assert!(
+        entries
+            .iter()
+            .rev()
+            .map(|entry| &entry.query)
+            .eq(&review.statements)
+    );
+    client
+        .batch_execute("ALTER TABLE features ALTER COLUMN id TYPE bigint")
+        .await?;
+    let error = review
+        .validate(&context, &stale[1..])?
+        .apply(&client, true, &cancelled, None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("metadata"));
+    client.batch_execute("ROLLBACK").await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable PostgreSQL fixture in docs/development.md"]
+async fn direct_update_and_replayed_preview_preserve_postgres_values() -> Result<(), Box<dyn Error>>
+{
+    let client = fixture_client().await?;
+    client
+        .batch_execute(
+            "BEGIN;
+         CREATE TEMP TABLE typed_edits (id bigint PRIMARY KEY, amount numeric, note text,
+             tags text[], raw json, docs json[], payload jsonb, created date);
+         INSERT INTO typed_edits VALUES (9223372036854775807, 0, 'old', '[0:1]={one,NULL}',
+             'null', ARRAY['{}'::json, NULL], NULL, '2026-01-01');
+         SAVEPOINT before_edit",
+        )
+        .await?;
+    let result = execute_on_client_observed(
+        &client,
+        "SELECT * FROM typed_edits",
+        0,
+        200,
+        None,
+        &ReflectionCache::default(),
+        None,
+    )
+    .await?;
+    let key = &result.row_keys[0];
+    let context = EditContext {
+        connection_id: "fixture".into(),
+        connection_updated_at: "revision".into(),
+        transaction_id: Some("held".into()),
+        commit_mode: CommitMode::Manual,
+    };
+    let amount = "9007199254740993.0000000000000000123";
+    let note = "Změna '$1' \\ $12";
+    let updates = [RowUpdate {
+        schema: key.schema.clone(),
+        table: key.table.clone(),
+        key_columns: key.columns.clone(),
+        values: json!({
+            "amount": amount, "note": note, "tags": ["x,y", "NULL", null, "a\"b\\"],
+            "raw": null, "docs": r#"[-1:0]={"null",NULL}"#, "payload": "null", "created": "2026-02-01"
+        }).as_object().unwrap().clone(),
+        original: result.rows[0].as_object().unwrap().clone(),
+        default_columns: vec![],
+        overwrite_changed_cells: false,
+    }];
+    let review = preview_row_updates(&updates, &result.columns, key, context.clone())?;
+    let edit = review.validate(&context, &updates)?;
+    let cancelled = AtomicBool::new(false);
+    // A lower-bound-only change must still invalidate the optimistic check.
+    client
+        .batch_execute("UPDATE typed_edits SET tags = '[1:2]={one,NULL}'")
+        .await?;
+    assert!(
+        edit.apply(&client, true, &cancelled, None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("matched 0 rows")
+    );
+    for replay in [false, true] {
+        client.batch_execute("ROLLBACK TO before_edit").await?;
+        if replay {
+            assert_eq!(client.execute(&review.statements[1], &[]).await?, 1);
+        } else {
+            assert_eq!(
+                edit.apply(&client, true, &cancelled, None)
+                    .await?
+                    .updated_rows,
+                1
+            );
+        }
+        let row = client
+            .query_one(
+                "SELECT amount::text, note, tags, raw IS NULL AND payload = 'null'::jsonb
+                AND array_lower(docs, 1) = -1 AND docs[-1]::text = 'null'
+                AND docs[0] IS NULL AND created = DATE '2026-02-01' FROM typed_edits",
+                &[],
+            )
+            .await?;
+        assert_eq!(row.get::<_, String>(0), amount);
+        assert_eq!(row.get::<_, String>(1), note);
+        assert_eq!(
+            row.get::<_, Vec<Option<String>>>(2),
+            vec![
+                Some("x,y".into()),
+                Some("NULL".into()),
+                None,
+                Some("a\"b\\".into())
+            ]
+        );
+        assert!(row.get::<_, bool>(3));
+    }
+    client.batch_execute("ROLLBACK").await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable PostgreSQL fixture in docs/development.md"]
+async fn empty_grids_keep_the_statement_count_and_execution_stages() -> Result<(), Box<dyn Error>> {
+    let client = fixture_client().await?;
+    client
+        .batch_execute(
+            "CREATE TEMP TABLE activity_rows AS SELECT n FROM generate_series(1, 4) AS n",
+        )
+        .await?;
+    let storage = Storage::in_memory()?;
+    let cache = ReflectionCache::default();
+    let notify = |saved: Result<(), CoreError>| saved.unwrap();
+    for (sql, count, verb) in [
+        ("UPDATE activity_rows SET n = n + 1", 4, Some("updated")),
+        ("DELETE FROM activity_rows WHERE n = 2", 1, Some("deleted")),
+        ("DELETE FROM activity_rows WHERE false", 0, Some("deleted")),
+        ("SELECT n FROM activity_rows WHERE false", 0, None),
+    ] {
+        let stages = StageRecorder::default();
+        let history = StatementHistory::new(&storage, "fixture", &notify).with_observer(&stages);
+        let result =
+            execute_on_client_observed(&client, sql, 0, 200, None, &cache, Some(&history)).await?;
+        assert!(result.rows.is_empty());
+        assert_eq!(result.row_count, count);
+        assert_eq!(catabase_core::sql::row_change_verb(sql), verb);
+        assert_eq!(result.columns.is_empty(), verb.is_some());
+        let stages = stages.0.into_inner().unwrap();
+        assert!(stages.contains(&QueryStage::ExecutingSql));
+        assert_eq!(stages.last(), Some(&QueryStage::SavingHistory));
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -339,6 +626,9 @@ async fn batch_limits_each_eligible_statement_and_records_the_sql_sent()
     }
     assert_eq!(results[2].result.as_ref().unwrap().rows.len(), 4);
     assert_eq!(results[3].result.as_ref().unwrap().rows.len(), 5);
+    assert_eq!(results[3].row_verb, Some("inserted"));
+    assert_eq!(results[4].row_verb, None);
+    assert_eq!(results[4].result.as_ref().unwrap().row_count, 1);
     let plan = results[4].result.as_ref().unwrap().rows[0]["QUERY PLAN"]
         .as_str()
         .unwrap();

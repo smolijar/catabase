@@ -17,18 +17,19 @@ use std::{
 };
 
 use catabase_core::{
-    ApplyUpdatesResult, BatchStatement, CommandTimings, CommitMode, ConnectionFields,
+    ApplyUpdatesResult, BatchStatement, ColumnMeta, CommandTimings, CommitMode, ConnectionFields,
     ConnectionInput, ConnectionRecord, ConnectionStats, CoreError, DEFAULT_AUTO_LIMIT_ROWS,
     ForeignKeyLookup, ForeignKeyValues, HistoryPage, HistoryStats, HistoryStorageStats, PgClient,
     PgErrorInfo, PgPool, PooledPgClient, QueryCancellation, QueryResult, QueryStage,
-    ReflectionCache, ResultLimits, RowUpdate, SchemaSnapshot, SchemaTree, Settings,
+    ReflectionCache, ResultLimits, RowKey, RowUpdate, SchemaSnapshot, SchemaTree, Settings,
     SkippedHistorySnapshot, StatementHistory, StatementKind, StatementObserver, StatementRange,
-    Storage, TransactionActivity, TransactionActivityTracker,
-    apply_row_updates_observed as apply_rows, build_connection_url as build_url,
+    Storage, TransactionActivity, TransactionActivityTracker, build_connection_url as build_url,
     checkout_pool_client, classify_statement, connection_stats as load_connection_stats,
     create_pool, execute_on_client_observed, get_ddl_on_client as load_ddl,
     lookup_foreign_key_values as lookup_fk_values, parse_connection_url as parse_url,
-    requires_transaction, split_editor_statements, split_statements,
+    requires_transaction,
+    row_updates::{EditContext, RowUpdatePreview},
+    split_editor_statements, split_statements,
     sql::{result_count_sql, row_change_verb, transaction_activity_scope},
     test_connection as test_pg_connection, validate_transaction_sql,
 };
@@ -118,6 +119,8 @@ struct AppError {
     connection_failure: Option<ConnectionFailure>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     statements: Vec<BatchStatement>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    progress: Vec<diagnostics::QueryProgressStep>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -162,6 +165,8 @@ struct CommitFeedback {
 struct QueryExecution {
     #[serde(flatten)]
     result: QueryResult,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    progress: Vec<diagnostics::QueryProgressStep>,
     #[serde(skip_serializing_if = "Option::is_none")]
     commit_feedback: Option<CommitFeedback>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -178,6 +183,7 @@ impl From<QueryResult> for QueryExecution {
     fn from(result: QueryResult) -> Self {
         Self {
             result,
+            progress: Vec::new(),
             commit_feedback: None,
             history_entry_ids: Vec::new(),
             skipped_history_snapshot: None,
@@ -196,17 +202,13 @@ impl QueryExecution {
     ) -> Self {
         let affected_rows = row_verb.map(|_| result.row_count);
         Self {
-            result,
-            history_entry_ids: Vec::new(),
-            skipped_history_snapshot: None,
-            statements: Vec::new(),
-            batch_statements_replayable: false,
             commit_feedback: Some(CommitFeedback {
                 outcome,
                 transaction_id,
                 affected_rows,
                 row_verb,
             }),
+            ..result.into()
         }
     }
 }
@@ -282,6 +284,7 @@ impl From<CoreError> for AppError {
                 position,
                 connection_failure,
                 statements: Vec::new(),
+                progress: Vec::new(),
             };
         }
 
@@ -294,6 +297,7 @@ impl From<CoreError> for AppError {
             position: None,
             connection_failure,
             statements: Vec::new(),
+            progress: Vec::new(),
         }
     }
 }
@@ -646,20 +650,39 @@ async fn execute_query(
     }
     .await;
     state.cancels.lock().await.remove(&query_token);
-    outcome.map(|mut execution| {
-        diagnostic_observer.progress(QueryStage::ReturningResults);
-        if let Some(command) = execution
-            .result
-            .timings
-            .as_mut()
-            .and_then(|timings| timings.command.as_mut())
-        {
-            let total_ms = command_start.elapsed().as_secs_f64() * 1000.0;
-            command.setup_ms += total_ms - command.total_ms;
-            command.total_ms = total_ms;
+    let mut execution = match outcome {
+        Ok(execution) => execution,
+        Err(mut error) => {
+            error.progress = diagnostic_observer.into_steps();
+            return Err(error);
         }
-        execution
-    })
+    };
+    diagnostic_observer.progress(QueryStage::ReturningResults);
+    if !read_only_replay {
+        execution.progress = diagnostic_observer.into_steps();
+    }
+    if let Some(command) = execution
+        .result
+        .timings
+        .as_mut()
+        .and_then(|timings| timings.command.as_mut())
+    {
+        let total_ms = command_start.elapsed().as_secs_f64() * 1000.0;
+        command.setup_ms += total_ms - command.total_ms;
+        command.total_ms = total_ms;
+    }
+    Ok(execution)
+}
+
+#[tauri::command]
+async fn preview_row_updates(
+    updates: Vec<RowUpdate>,
+    columns: Vec<ColumnMeta>,
+    key: RowKey,
+    context: EditContext,
+) -> Result<RowUpdatePreview, AppError> {
+    catabase_core::row_updates::preview_row_updates(&updates, &columns, &key, context)
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -669,11 +692,25 @@ async fn apply_row_updates(
     connection_id: String,
     query_token: String,
     updates: Vec<RowUpdate>,
+    preview: RowUpdatePreview,
 ) -> Result<AppliedRows, AppError> {
     let _workspace = state.updates.workspace_operation()?;
     let cancellation = begin_operation(&state, &query_token).await;
     let outcome = async {
+        let mut tx = cancellation
+            .setup(async { Ok::<_, CoreError>(state.tx.lock().await) })
+            .await?;
         let active = requested_connection(&state, Some(&connection_id)).await?;
+        let mode = state.storage.get_settings()?.commit_mode;
+        let reviewed = preview.validate(
+            &EditContext {
+                connection_id: active.id.clone(),
+                connection_updated_at: active.updated_at.clone(),
+                transaction_id: tx.as_ref().map(|session| session.history_id.clone()),
+                commit_mode: mode,
+            },
+            &updates,
+        )?;
         let notify = |saved| notify_history(&app, saved);
         let diagnostic_observer = diagnostics::QueryObserver::new(&app);
         let history = StatementHistory::new(&state.storage, &active.id, &notify)
@@ -684,11 +721,7 @@ async fn apply_row_updates(
             )
             .into());
         }
-        let mut tx = cancellation
-            .setup(async { Ok::<_, CoreError>(state.tx.lock().await) })
-            .await?;
-        let mode = state.storage.get_settings()?.commit_mode;
-        if tx.is_none() && mode.opens_transaction(true) && (1..=1000).contains(&updates.len()) {
+        if tx.is_none() && mode.opens_transaction(true) {
             let pool = cancellation.setup(active_pool(&state, &active)).await?;
             let run = QueryRun {
                 history: &history,
@@ -717,23 +750,18 @@ async fn apply_row_updates(
             check_transaction_connection(&session.connection_id, &active.id)?;
             let transaction_id = session.history_id.clone();
             history.set_transaction(Some(transaction_id.clone()));
-            let before = if (1..=1000).contains(&updates.len()) {
-                session
-                    .activity
-                    .before_write(&session.client, session.ssl, &cancellation, false)
-                    .await
-            } else {
-                Ok(())
-            };
+            let before = session
+                .activity
+                .before_write(&session.client, session.ssl, &cancellation, false)
+                .await;
             let result = match before {
                 Ok(()) => {
                     cancellation
                         .run(
                             &session.client,
                             session.ssl,
-                            apply_rows(
+                            reviewed.apply(
                                 &session.client,
-                                &updates,
                                 true,
                                 cancellation.flag(),
                                 Some(&history),
@@ -787,13 +815,7 @@ async fn apply_row_updates(
                 .run(
                     &client,
                     active.ssl,
-                    apply_rows(
-                        &client,
-                        &updates,
-                        false,
-                        cancellation.flag(),
-                        Some(&history),
-                    ),
+                    reviewed.apply(&client, false, cancellation.flag(), Some(&history)),
                 )
                 .await;
             state.cancels.lock().await.remove(&query_token);
@@ -2010,6 +2032,7 @@ pub fn run() {
             updater::open_releases,
             updater::open_release_link,
             activate_connection,
+            preview_row_updates,
             apply_row_updates,
             build_connection_url,
             cancel_query,

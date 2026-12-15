@@ -455,7 +455,44 @@ pub fn row_change_verb(sql: &str) -> Option<&'static str> {
     match leading_keywords(&statement.text, 1).first()?.as_str() {
         "update" => Some("updated"),
         "delete" => Some("deleted"),
-        "insert" | "merge" => Some("affected"),
+        "merge" => Some("affected"),
+        "insert" => Some(parsed_row_change(&statement.text).unwrap_or("affected")),
+        "with" => parsed_row_change(&statement.text),
+        _ => None,
+    }
+}
+
+fn parsed_row_change(sql: &str) -> Option<&'static str> {
+    use sqlparser::{
+        ast::{OnConflict, OnConflictAction, OnInsert, SetExpr, Statement},
+        dialect::PostgreSqlDialect,
+        parser::Parser,
+    };
+
+    let parsed = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
+    let [statement] = parsed.as_slice() else {
+        return None;
+    };
+    let command = match statement {
+        Statement::Query(query) => match query.body.as_ref() {
+            SetExpr::Insert(s) | SetExpr::Update(s) | SetExpr::Delete(s) | SetExpr::Merge(s) => s,
+            _ => return None,
+        },
+        other => other,
+    };
+    match command {
+        Statement::Update(_) => Some("updated"),
+        Statement::Delete(_) => Some("deleted"),
+        Statement::Merge(_) => Some("affected"),
+        // An upsert can count both inserts and updates in the same statement.
+        Statement::Insert(insert) => Some(match &insert.on {
+            None
+            | Some(OnInsert::OnConflict(OnConflict {
+                action: OnConflictAction::DoNothing,
+                ..
+            })) => "inserted",
+            _ => "affected",
+        }),
         _ => None,
     }
 }
@@ -658,6 +695,37 @@ fn dollar_tag_at(sql: &str, index: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn result_counts_describe_only_the_outer_statement() {
+        for (sql, verb) in [
+            (
+                "-- comment\nUPDATE cats SET age = 1 RETURNING *",
+                Some("updated"),
+            ),
+            ("DELETE FROM cats WHERE false", Some("deleted")),
+            ("INSERT INTO cats VALUES (1)", Some("inserted")),
+            (
+                "INSERT INTO cats VALUES (1) ON CONFLICT DO NOTHING",
+                Some("inserted"),
+            ),
+            (
+                "INSERT INTO cats VALUES (1) ON CONFLICT (id) DO UPDATE SET age = 1",
+                Some("affected"),
+            ),
+            (
+                "WITH c AS (SELECT 1) UPDATE cats SET age = 2",
+                Some("updated"),
+            ),
+            (
+                "WITH c AS (DELETE FROM cats RETURNING *) SELECT * FROM c",
+                None,
+            ),
+            ("DELETE FROM cats; SELECT 1", None),
+        ] {
+            assert_eq!(row_change_verb(sql), verb, "{sql}");
+        }
+    }
 
     #[test]
     fn empty_separators_are_not_statements() {

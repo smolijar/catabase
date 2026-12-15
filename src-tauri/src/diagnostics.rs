@@ -233,15 +233,44 @@ pub(super) struct QueryTracking(Option<Arc<Diagnostics>>, DateTime<Utc>);
 pub(super) struct QueryObserver {
     app: AppHandle,
     tracking: Mutex<Option<QueryTracking>>,
-    progress: Option<(String, Instant)>,
+    progress: Option<QueryProgress>,
+}
+
+struct QueryProgress {
+    token: String,
+    started_at: Instant,
+    steps: Mutex<Vec<QueryProgressStep>>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct QueryProgressStep {
+    stage: QueryStage,
+    elapsed_ms: f64,
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct QueryProgress<'a> {
+struct QueryProgressUpdate<'a> {
     query_token: &'a str,
-    stage: QueryStage,
-    elapsed_ms: f64,
+    #[serde(flatten)]
+    step: QueryProgressStep,
+}
+
+impl QueryProgress {
+    fn record(&self, stage: QueryStage) -> QueryProgressUpdate<'_> {
+        let step = QueryProgressStep {
+            stage,
+            elapsed_ms: self.started_at.elapsed().as_secs_f64() * 1000.0,
+        };
+        if let Ok(mut steps) = self.steps.lock() {
+            steps.push(step);
+        }
+        QueryProgressUpdate {
+            query_token: &self.token,
+            step,
+        }
+    }
 }
 
 impl QueryObserver {
@@ -254,22 +283,26 @@ impl QueryObserver {
     }
 
     pub(super) fn with_progress(mut self, query_token: &str, started_at: Instant) -> Self {
-        self.progress = Some((query_token.to_owned(), started_at));
+        self.progress = Some(QueryProgress {
+            token: query_token.to_owned(),
+            started_at,
+            steps: Mutex::default(),
+        });
         self
+    }
+
+    // The command response can reach the webview before the last live events.
+    pub(super) fn into_steps(self) -> Vec<QueryProgressStep> {
+        self.progress
+            .and_then(|progress| progress.steps.into_inner().ok())
+            .unwrap_or_default()
     }
 }
 
 impl catabase_core::StatementObserver for QueryObserver {
     fn progress(&self, stage: QueryStage) {
-        if let Some((query_token, started_at)) = &self.progress {
-            let _ = self.app.emit(
-                "query-progress",
-                QueryProgress {
-                    query_token,
-                    stage,
-                    elapsed_ms: started_at.elapsed().as_secs_f64() * 1000.0,
-                },
-            );
+        if let Some(progress) = &self.progress {
+            let _ = self.app.emit("query-progress", progress.record(stage));
         }
     }
 
@@ -736,6 +769,26 @@ fn stack(thread: &Value, images: &[Value], limit: usize) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn recorded_steps_match_live_events_without_the_routing_token() {
+        let progress = QueryProgress {
+            token: "query-1".into(),
+            started_at: Instant::now(),
+            steps: Mutex::default(),
+        };
+        progress.record(QueryStage::GettingConnection);
+        let event = serde_json::to_value(progress.record(QueryStage::ReturningResults)).unwrap();
+        let steps = serde_json::to_value(progress.steps.into_inner().unwrap()).unwrap();
+        assert_eq!(steps[0]["stage"], "gettingConnection");
+        assert_eq!(
+            steps[1],
+            json!({"stage": "returningResults", "elapsedMs": event["elapsedMs"]})
+        );
+        assert!(event["elapsedMs"].is_number());
+        assert_eq!(event["stage"], "returningResults");
+        assert_eq!(event["queryToken"], "query-1");
+    }
 
     struct Fixture(PathBuf);
     impl Fixture {

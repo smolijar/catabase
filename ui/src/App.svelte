@@ -68,8 +68,8 @@
   import { editorSearchShortcut, runInNewTabModifier, tabCloseShortcut, tabNavigationShortcut, workspaceSearchShortcut } from './lib/editorSearch';
   import { DEFAULT_EDITOR_FONT_SIZE, EDITOR_FONT_STORAGE_KEY, fontSizeShortcut, resizeEditorFont, restoreEditorFontSize } from './lib/editorFont';
   import type { QueryTimingDetails } from './lib/queryTiming';
-  import { appendQueryProgress, isQueryProgressStep } from './lib/queryProgress';
-  import type { QueryProgressStep, QueryProgressUpdate } from './lib/queryProgress';
+  import { appendQueryProgress, finishQueryProgress, isQueryProgressStep, queryActivity } from './lib/queryProgress';
+  import type { QueryProgressStep, QueryProgressUpdate, QueryTimeline } from './lib/queryProgress';
   import { createConnectionTester } from './lib/connectionTest';
   import { createConnectionHealthcheck, createWindowFocusTracker } from './lib/connectionHealthcheck';
   import type { ConnectionTestState } from './lib/connectionTest';
@@ -90,6 +90,7 @@
     ConnectionInput,
     ConnectionRecord,
     ConnectionStats,
+    EditContext,
     ExecutionTarget,
     HistoryEntry,
     HistoryStats,
@@ -99,6 +100,7 @@
     QueryResult,
     ResultLimits,
     RowUpdate,
+    RowUpdatePreview,
     SchemaItem,
     SchemaSnapshot,
     Settings,
@@ -289,8 +291,16 @@
   );
   let resultsHeight = 360;
   let resizingResults = false;
-  let showUpdatePreview = false;
-  let checkOriginalValues = true;
+  type EditReview = {
+    result: ResultTab;
+    target: EditTarget;
+    context: EditContext;
+    updates: RowUpdate[];
+    checkOriginalValues: boolean;
+    preview?: RowUpdatePreview;
+  };
+  let updateReview: EditReview | null = null;
+  $: showUpdatePreview = Boolean(updateReview);
   let updateReviewError = '';
   let discardRunConfirmation: { changeCount: number; connectionName?: string; globalSelection?: boolean; resolve: (confirmed: boolean) => void } | null = null;
   let schemaRequest = 0;
@@ -417,10 +427,11 @@
   $: resultUsable = Boolean(activeConnection) && canUseResult(resultSession, tabConnectionId) && tabKind === 'query';
   $: editEligibility = assessRowEditing(result, editMode ? originalRows : result?.rows);
   $: editableColumns = editEligibility.target?.editableColumns.map((column) => column.name) ?? [];
-  $: reviewedUpdates = showUpdatePreview && resultUsable && editEligibility.target
-    && pendingChanges.every((change) => editableColumns.includes(change.column))
-    ? buildRowUpdates(editEligibility.target, originalRows, pendingChanges, checkOriginalValues)
-    : [];
+  $: reviewCurrent = updateReview && updateReview.result === selectedResult && resultUsable
+    && updateReview.context.connectionId === activeConnection?.id
+    && updateReview.context.connectionUpdatedAt === activeConnection.updatedAt
+    && updateReview.context.commitMode === settings.commitMode
+    && updateReview.context.transactionId === (txStatus.transactionId ?? null);
   $: editDisabledReason = running || connectionMutation ? 'Wait for the current operation to finish before editing.'
     : queryError ? 'Show previous results before editing.'
     : activeConnection?.options?.readOnly ? 'Cell editing is disabled for this read-only connection.'
@@ -807,7 +818,7 @@
     tabKind = tab.kind;
     tabConnectionId = tab.connectionId;
     editorViewState = tab.viewState;
-    showUpdatePreview = false;
+    updateReview = null;
   }
 
   function switchTab(id: string) {
@@ -1477,11 +1488,12 @@
     showHistorySnapshotWarning(incoming.flatMap(item => item.historySnapshotCandidates ?? []));
   }
 
-  function batchResultTabs(context: ResultContext, statements: BatchStatement[], error: AppError | null, feedback?: QueryResult['commitFeedback']) {
-    return statements.flatMap(({ statement, executedSql, result, durationMs, historyEntryId, skippedHistorySnapshot }) => {
+  function batchResultTabs(context: ResultContext, timeline: QueryTimeline, statements: BatchStatement[], error: AppError | null, feedback?: QueryResult['commitFeedback']) {
+    return statements.flatMap(({ statement, executedSql, result, rowVerb, durationMs, historyEntryId, skippedHistorySnapshot }) => {
       if (!result && !error) return [];
       const statementContext = {
         ...context, durationMs, executedSql, fromBatch: true,
+        activity: queryActivity(timeline, result, rowVerb),
         execution: { sql: statement.text, start: context.execution.start + statement.start, end: context.execution.start + statement.end },
         historyEntryIds: historyEntryId == null ? undefined : [historyEntryId]
       };
@@ -1669,7 +1681,10 @@
     const op = beginOperation('query', connectionId);
     let completion: ActivityCompletion = 'completed';
     let errorCode: string | undefined;
-    const context = liveResultContext(target, connectionId);
+    const context = liveResultContext(target, connectionId, new Date(op.startedAt).toISOString());
+    const timeline = (recorded?: QueryProgressStep[]) => finishQueryProgress({
+      startedAt: op.startedAt, elapsedMs: performance.now() - timingStart, steps: op.progress?.steps ?? []
+    }, recorded);
     const placeholder = createResultTab(crypto.randomUUID(), context, null);
     const pendingId = placeholder.id;
     op.resultId = pendingId;
@@ -1681,11 +1696,14 @@
       void loadConnectionStats();
       const invokeStart = performance.now();
       rememberConnection(op.connectionId);
-      const { statements, skippedHistorySnapshot, batchStatementsReplayable, ...next } = await connectionTester.query(op.connectionId, () => api.executeQuery(target.sql, op.token, 0, undefined, op.connectionId, false, true));
+      const { statements, progress, skippedHistorySnapshot, batchStatementsReplayable, ...next } = await connectionTester.query(op.connectionId, () => api.executeQuery(target.sql, op.token, 0, undefined, op.connectionId, false, true));
       const invokeEnd = performance.now();
       if (!isCurrentOperation(op)) return;
-      const incoming = statements?.length ? batchResultTabs({ ...context, batchStatementsReplayable }, statements, null, next.commitFeedback)
-        : [createResultTab(crypto.randomUUID(), { ...context, historyEntryIds: next.historyEntryIds }, next, null, skippedHistorySnapshot)];
+      const completed = timeline(progress);
+      const incoming = statements?.length ? batchResultTabs({ ...context, batchStatementsReplayable }, completed, statements, null, next.commitFeedback)
+        : [createResultTab(crypto.randomUUID(), {
+            ...context, historyEntryIds: next.historyEntryIds, activity: queryActivity(completed, next)
+          }, next, null, skippedHistorySnapshot)];
       showQueryResults(tabId, incoming, append, pendingId);
       await tick();
       const uiEnd = performance.now();
@@ -1698,20 +1716,22 @@
         client: { targetMs, invokeMs: invokeEnd - invokeStart, uiMs: uiEnd - invokeEnd, totalMs: targetMs + uiEnd - timingStart }
       });
     } catch (error) {
-      const { statements, ...normalized } = normalizeAppError(error);
+      const { statements, progress, ...normalized } = normalizeAppError(error);
       errorCode = normalized.code ?? undefined;
       completion = errorCode === '57014' ? 'cancelled' : 'failed';
       if (!isCurrentOperation(op)) return;
-      const incoming = statements?.length ? batchResultTabs(context, statements, normalized.code === '57014' ? null : normalized) : [];
+      const completed = timeline(progress);
+      const failedContext = { ...context, activity: queryActivity(completed, null) };
+      const incoming = statements?.length ? batchResultTabs(context, completed, statements, normalized.code === '57014' ? null : normalized) : [];
       if (normalized.code === '57014') {
         if (incoming.length) showQueryResults(tabId, incoming, append, pendingId);
         setStatus(incoming.length ? `Query cancelled after ${incoming.length} completed ${incoming.length === 1 ? 'statement' : 'statements'}.` : 'Query cancelled.');
       } else if (normalized.connectionFailure === 'connect') {
         const failure = connectBeforeRunError(normalized, context.connectionName);
         if (previousResultId && !append) patchResult(tabId, previousResultId, { error: failure });
-        else showQueryResults(tabId, [createResultTab(crypto.randomUUID(), context, null, failure)], append, pendingId);
+        else showQueryResults(tabId, [createResultTab(crypto.randomUUID(), failedContext, null, failure)], append, pendingId);
       } else {
-        if (!incoming.some(item => item.error)) incoming.push(createResultTab(crypto.randomUUID(), context, null, normalized));
+        if (!incoming.some(item => item.error)) incoming.push(createResultTab(crypto.randomUUID(), failedContext, null, normalized));
         showQueryResults(tabId, incoming, append, pendingId);
         if (normalized.position && activeTab === tabId && sql === draftSql) {
           const offset = Array.from(target.sql).slice(0, normalized.position - 1).join('').length;
@@ -2590,35 +2610,48 @@
     return api.foreignKeyValues(tabConnectionId, token, request);
   }
 
-  function previewUpdates() {
-    if (!pendingChanges.length) {
-      flash('No pending changes.');
+  async function previewUpdates(checkOriginalValues: boolean) {
+    if (operation || connectionMutation) return;
+    const target = editEligibility.target;
+    if (!target || !selectedResult || !result || !resultUsable || !activeConnection || editDisabledReason
+      || !pendingChanges.length || !pendingChanges.every(change => editableColumns.includes(change.column))) {
+      updateReview = null;
+      flash(editDisabledReason || 'Review unavailable. Refresh the result before editing.', true);
       return;
     }
-    checkOriginalValues = true;
+    const request: EditReview = {
+      result: selectedResult,
+      target,
+      context: {
+        connectionId: activeConnection.id, connectionUpdatedAt: activeConnection.updatedAt,
+        transactionId: txStatus.transactionId ?? null, commitMode: settings.commitMode
+      },
+      updates: buildRowUpdates(target, originalRows, pendingChanges, checkOriginalValues),
+      checkOriginalValues
+    };
+    // Drop the previous confirmation immediately, including when the guard changes.
+    updateReview = request;
     updateReviewError = '';
-    showUpdatePreview = true;
+    try {
+      const preview = await api.previewRowUpdates(request.updates, result.columns, target.key, request.context);
+      if (updateReview === request) updateReview = { ...request, preview };
+    } catch (error) {
+      if (updateReview === request) updateReviewError = `Cannot preview changes. ${errorMessage(error)}`;
+    }
   }
 
   async function applyUpdates() {
-    if (!selectedResult || !pendingChanges.length || operation || connectionMutation || !resultUsable || !tabConnectionId) {
-      flash('No pending changes.');
-      return;
-    }
-    if (!reviewedUpdates.length) {
-      flash(`Apply disabled: ${editEligibility.reason || 'Re-run the query to refresh its row key.'}`);
-      return;
-    }
+    if (!updateReview?.preview || !reviewCurrent || !selectedResult || operation || connectionMutation || !tabConnectionId) return;
 
+    const { updates, preview } = updateReview;
     updateReviewError = '';
     const op = beginOperation('apply', tabConnectionId);
     const resultId = selectedResult.id;
     const editedResult = result!;
     const editedRows = cloneRows(editedResult.rows);
     const editedIndices = [...new Set(pendingChanges.map(change => change.rowIndex))];
-    const updates = reviewedUpdates;
     try {
-      const applied = await api.applyRowUpdates(op.connectionId, op.token, updates);
+      const applied = await api.applyRowUpdates(op.connectionId, op.token, updates, preview);
       if (!isCurrentOperation(op)) return;
       if (applied.commitFeedback.outcome === 'interrupted') {
         updateReviewError = `${commitFeedbackLabel(applied.commitFeedback)}. Staged edits retained.`;
@@ -2638,7 +2671,7 @@
       if (!allDefaultsReturned) {
         const tab = tabs.find(item => item.id === op.tabId);
         if (tab) removeResultTab(tab, resultId);
-        showUpdatePreview = false;
+        updateReview = null;
         flash(`${commitFeedbackLabel(applied.commitFeedback)}. Run the query again to see the default values.`);
         return;
       }
@@ -2646,7 +2679,7 @@
         data: { ...editedResult, rows: editedRows, commitFeedback: applied.commitFeedback },
         originalRows: editedRows, pendingChanges: [], editMode: false
       });
-      showUpdatePreview = false;
+      updateReview = null;
       flash(commitFeedbackLabel(applied.commitFeedback));
     } catch (error) {
       const cancelled = normalizeAppError(error).code === '57014';
@@ -2661,27 +2694,6 @@
     if (!selectedResult) return;
     patchResult(activeTab, selectedResult.id, discardResultEdits(selectedResult));
     if (pendingChanges.length) flash('Pending edits discarded.');
-  }
-
-  function generateUpdateSql(target: EditTarget, updates: RowUpdate[]): string {
-    const columnTypes = new Map([...target.keyColumns, ...target.editableColumns]
-      .filter((column) => !column.isEnum)
-      .map((column) => [column.sourceName, column.typeName]));
-    return updates.map((update) => {
-      const assignments = [
-        ...Object.entries(update.values).map(([column, value]) => `${quoteIdent(column)} = ${sqlLiteral(value)}`),
-        ...(update.defaultColumns ?? []).map(column => `${quoteIdent(column)} = DEFAULT`)
-      ];
-      const predicates = Object.entries(update.original).map(([column, value]) => {
-        const name = quoteIdent(column);
-        const literal = sqlLiteral(value);
-        if (update.keyColumns.includes(column)) return value === null ? `${name} IS NULL` : `${name} = ${literal}`;
-        const type = columnTypes.get(column);
-        if (type === 'json' || type === 'jsonb') return `to_jsonb(${name}) IS NOT DISTINCT FROM to_jsonb(${literal}::${type})`;
-        return `${name} IS NOT DISTINCT FROM ${literal}`;
-      });
-      return `UPDATE ${quoteIdent(update.schema)}.${quoteIdent(update.table)}\nSET ${assignments.join(',\n    ')}\nWHERE ${predicates.join('\n  AND ')};`;
-    }).join('\n\n');
   }
 
   function detectEditTarget(): EditTarget | null {
@@ -2734,13 +2746,6 @@
 
   function cloneRows(rows: Record<string, unknown>[]): Record<string, unknown>[] {
     return rows.map((row) => ({ ...row }));
-  }
-
-  function sqlLiteral(value: unknown): string {
-    if (value === null || value === undefined) return 'NULL';
-    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
-    if (typeof value === 'object') value = JSON.stringify(value);
-    return `E'${String(value).replaceAll('\\', '\\\\').replaceAll("'", "''")}'`;
   }
 
   function quoteIdent(value: string): string {
@@ -3173,7 +3178,7 @@
         {#key `${activeTab}:${selectedResult?.id ?? ''}`}
           <ResultsGrid
             bind:this={resultsGrid}
-            result={queryError ? null : result} hasDetails={Boolean(resultContext && (result || queryError || !resultOperation))}
+            result={queryError ? null : result} activity={resultContext?.activity} hasDetails={Boolean(resultContext && (result || queryError || !resultOperation))}
             {editableColumns} {editDisabledReason} {canLoadMore} {loadMoreBlockedReason} {countAction} totalRows={selectedResult?.totalRows}
             schemaItems={resultSession?.connectionId === tabConnectionId ? schemaItems : []}
             resultContext={`${activeTab}:${selectedResult?.id ?? ''}`}
@@ -3203,7 +3208,7 @@
                   <ActionMenu ariaLabel="Copy formats and export" disabled={copyDisabled} iconOnly triggerIcon="chevron-down" items={exportItems} onSelect={handleExport} />
                 </div>
                 {#if editMode && !queryError}
-                  <button disabled={!pendingChanges.length || running || Boolean(connectionMutation)} on:click={previewUpdates}>Review {pendingChanges.length} {pendingChanges.length === 1 ? 'edit' : 'edits'}</button>
+                  <button disabled={!pendingChanges.length || running || Boolean(connectionMutation)} on:click={() => previewUpdates(true)}>Review {pendingChanges.length} {pendingChanges.length === 1 ? 'edit' : 'edits'}</button>
                   <button disabled={running || Boolean(connectionMutation)} on:click={discardUpdates}>{pendingChanges.length ? 'Discard' : 'Cancel editing'}</button>
                 {:else}
                   <button aria-disabled={Boolean(editDisabledReason)} title={editDisabledReason || 'Edit cells using the selected primary or unique key'} on:click={() => enableEditMode()}><Icon name="edit" size={12} /> Edit cells</button>
@@ -3212,7 +3217,7 @@
             {/snippet}
             {#snippet notices()}
               {#if resultOperation?.progress && nowMs - resultOperation.startedAt >= 250}
-                <QueryProgressLog steps={resultOperation.progress.steps} elapsedMs={nowMs - resultOperation.startedAt} floating={resultOperation.kind === 'load' || resultOperation.kind === 'count'} />
+                <QueryProgressLog steps={resultOperation.progress.steps} startedAt={resultOperation.startedAt} elapsedMs={nowMs - resultOperation.startedAt} floating={resultOperation.kind === 'load' || resultOperation.kind === 'count'} />
               {/if}
               {#if editMode && !queryError}
                 <div class="edit-bar">
@@ -3374,27 +3379,34 @@
   </div>
 {/if}
 
-{#if showUpdatePreview}
-  <Modal label="Review cell edits" locked={running} onClose={() => (showUpdatePreview = false)}>
+{#if updateReview}
+  {@const key = updateReview.target.key}
+  {@const count = updateReview.result.pendingChanges.length}
+  <Modal label="Review cell edits" locked={running} onClose={() => (updateReview = null)}>
     <div class="modal update-review">
-      <div class="panel-head"><h2>Review cell edits</h2><button disabled={running} on:click={() => (showUpdatePreview = false)}>Close</button></div>
-      <p>{pendingChanges.length} staged {pendingChanges.length === 1 ? 'change' : 'changes'} on {resultSession?.connectionName}. {#if editEligibility.target}Rows are identified by {editEligibility.target.key.primaryKey ? 'primary' : 'unique'} key ({editEligibility.target.key.columns.join(', ')}).{/if}</p>
-      {#if txStatus.active || settings.commitMode !== 'auto'}
-        <p class="context-warning">{txStatus.active ? 'Changes will use the open transaction.' : 'Applying changes will open a transaction.'} Commit to save them, or Rollback to undo them.</p>
+      <div class="panel-head"><h2>Review cell edits</h2><button disabled={running} on:click={() => (updateReview = null)}>Close</button></div>
+      <p>{count} staged {count === 1 ? 'change' : 'changes'} on {updateReview.result.context.connectionName}. Rows are identified by {key.primaryKey ? 'primary' : 'unique'} key ({key.columns.join(', ')}).</p>
+      {#if updateReview.context.transactionId || updateReview.context.commitMode !== 'auto'}
+        <p class="context-warning">{updateReview.context.transactionId ? 'Changes will use the open transaction.' : 'Applying changes will open a transaction.'} Commit to save them, or Rollback to undo them.</p>
       {:else}
         <p class="context-warning">Changes will commit when applied.</p>
       {/if}
       <div>
-        <Switch label="Only if unchanged" bind:checked={checkOriginalValues} disabled={running} />
-        <p>{checkOriginalValues ? 'Apply only if the edited cells still match their original values.' : 'Match by row key and overwrite the edited cells even if they have changed.'}</p>
+        <Switch label="Only if unchanged" checked={updateReview.checkOriginalValues} onChange={previewUpdates} disabled={running || !reviewCurrent} />
+        <p>{updateReview.checkOriginalValues ? 'Apply only if the edited cells still match their original values.' : 'Match by row key and overwrite the edited cells even if they have changed.'}</p>
       </div>
-      {#if editEligibility.target && reviewedUpdates.length}
-        <SqlPreview sql={generateUpdateSql(editEligibility.target, reviewedUpdates)} {themeKey} />
-      {:else}
-        <p class="context-warning">Apply is unavailable without an unambiguous source table and a complete primary or unique key.</p>
+      {#if !reviewCurrent && !running}
+        <p class="error-text" role="alert">The result, connection or transaction changed. Go back to results and review the edits again.</p>
+      {:else if updateReview.preview}
+        <div class="review-sql">
+          <p>Values appear inline as in History. PostgreSQL receives them as bound parameters.</p>
+          <SqlPreview sql={updateReview.preview.statements.join('\n\n')} {themeKey} />
+        </div>
+      {:else if !updateReviewError}
+        <p role="status">Preparing SQL preview…</p>
       {/if}
       {#if updateReviewError}<p class="error-text" role="alert">{updateReviewError}</p>{/if}
-      <div class="row-actions"><button disabled={running} on:click={() => (showUpdatePreview = false)}>Back to results</button><button class="primary" disabled={running || Boolean(connectionMutation) || !reviewedUpdates.length} on:click={applyUpdates}>{running ? 'Applying…' : 'Apply changes'}</button></div>
+      <div class="row-actions"><button disabled={running} on:click={() => (updateReview = null)}>Back to results</button><button class="primary" disabled={running || Boolean(connectionMutation) || !reviewCurrent || !updateReview.preview} on:click={applyUpdates}>{running ? 'Applying…' : 'Apply changes'}</button></div>
     </div>
   </Modal>
 {/if}

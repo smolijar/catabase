@@ -12,6 +12,15 @@ export const activityStatusLabels: Record<ActivityStatus, string> = {
 
 export const activityCategoryLabels = { sql: 'SQL', query: 'Query', clipboard: 'Clipboard', connection: 'Connection', schema: 'Schema' };
 
+const timeFormat = new Intl.DateTimeFormat(undefined, {
+  hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3, hourCycle: 'h23'
+});
+
+export function displayTime(timestamp: string): string {
+  const date = new Date(timestamp);
+  return Number.isFinite(date.getTime()) ? timeFormat.format(date) : timestamp;
+}
+
 export function logTimestamp(timestamp: string): string {
   const date = new Date(timestamp);
   return Number.isFinite(date.getTime()) ? date.toISOString().replace('T', ' ').replace('Z', ' UTC') : timestamp;

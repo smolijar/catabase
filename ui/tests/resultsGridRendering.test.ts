@@ -4,6 +4,8 @@ import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
 import type { ViteDevServer } from 'vite';
 import type { ResultCountAction } from '../src/components/ResultRowCount.svelte';
+import { queryActivity } from '../src/lib/queryProgress.ts';
+import type { QueryTimeline } from '../src/lib/queryProgress.ts';
 import type { ColumnMeta, QueryResult, SchemaItem } from '../src/lib/types.ts';
 
 let server: ViteDevServer;
@@ -98,6 +100,50 @@ test('a saved execution without rows can still open Details', () => {
   assert.doesNotMatch(html, /data-result-view="record"/);
 });
 
+test('Grid keeps the finished log for empty results and Details always shows the same timeline', async () => {
+  const { default: Grid } = await server.ssrLoadModule('/src/components/ResultsGrid.svelte');
+  const { default: Details } = await server.ssrLoadModule('/src/components/ResultDetails.svelte');
+  const { default: Progress } = await server.ssrLoadModule('/src/components/QueryProgressLog.svelte');
+  const { render } = await server.ssrLoadModule('svelte/server');
+  const executedAt = '2026-12-15T10:00:00.990Z';
+  const timeline: QueryTimeline = {
+    startedAt: Date.parse(executedAt), elapsedMs: 16,
+    steps: [{ stage: 'gettingConnection', elapsedMs: 0 }, { stage: 'executingSql', elapsedMs: 5.2 }]
+  };
+  const live = render(Progress, { props: timeline }).body;
+  assert.match(live, /class="[^"]*\bcurrent\b/);
+  assert.doesNotMatch(live, /rows updated/);
+
+  const update: QueryResult = {
+    columns: [], rows: [], rowCount: 4, durationMs: 8, autoLimited: false, hasMore: false,
+    commitFeedback: { rowVerb: 'updated', affectedRows: 4, transactionId: 'tx', outcome: 'pending' }
+  };
+  const empty: QueryResult = {
+    ...update, columns: [{ name: 'id', typeOid: 23, typeName: 'int4', generated: false, primaryKey: true }],
+    rowCount: 0, commitFeedback: undefined
+  };
+  const cases: [QueryResult | null, string][] = [
+    [update, '4 rows updated'], [empty, '0 rows returned'],
+    [{ ...empty, rows: [{ id: 1 }], rowCount: 1 }, '1 row returned'], [null, 'Query failed']
+  ];
+  for (const [result, summary] of cases) {
+    const activity = queryActivity(timeline, result);
+    const context = { activity, connectionName: 'Test', executedAt, execution: { sql: 'SELECT 1' } };
+    const grid = render(Grid, { props: { result, activity, hasDetails: true } }).body;
+    const details = render(Details, { props: { result, context, executedAtLabel: 'Dec 15' } }).body;
+    const emptyResult = result && !result.rows.length;
+    if (!emptyResult) assert.doesNotMatch(grid, /Query progress/);
+    assert.match(details, /Activity log/);
+    for (const html of emptyResult ? [grid, details] : [details]) {
+      assert.match(html, /Get database connection[\s\S]*Execute SQL and fetch rows[\s\S]*10 ms/);
+      assert.match(html, /datetime="2026-12-15T10:00:00.995Z"/);
+      assert.match(html, /datetime="2026-12-15T10:00:01.006Z"/);
+      assert.ok(html.includes(summary));
+      assert.doesNotMatch(html, /class="[^"]*\bcurrent\b/);
+    }
+  }
+});
+
 test('the scroll canvas has the full result height independently of the rendered rows', () => {
   const html = renderGrid({ rowCount: 2000 });
   const canvas = html.match(/<div[^>]*class="grid-canvas\b[^>]*>/)?.[0] ?? '';
@@ -127,5 +173,5 @@ test('Details can show a saved total even when history did not keep a snapshot',
   const details = renderDetails(undefined, 20n, false);
   assert.match(details, /1 loaded · /);
   assert.match(details, /20 total/);
-  assert.doesNotMatch(details, /Get total/);
+  assert.doesNotMatch(details, /Get total|Activity log/);
 });

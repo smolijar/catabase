@@ -977,7 +977,9 @@ async fn execute_simple(
                 }
                 last = QueryResult {
                     columns: std::mem::take(&mut columns),
-                    row_count: if applied_limit.is_some() {
+                    // Some commands (e.g. EXPLAIN) return rows without a count
+                    // in the completion tag. Use the rows we actually received.
+                    row_count: if applied_limit.is_some() || affected == 0 {
                         rows.len()
                     } else {
                         affected as usize

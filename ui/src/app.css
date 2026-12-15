@@ -257,7 +257,9 @@ html:not([data-conn='none']) .status-bar { background: var(--accent-soft); }
 .form-grid { display: grid; grid-template-columns: 140px 1fr; gap: 12px; }
 .update-review p { color: var(--ink-muted); font-size: 13px; line-height: 20px; }
 .update-review .error-text { color: var(--danger); }
-.update-review pre { padding: 12px; border: 1px solid var(--line); background: var(--surface-1); border-radius: 4px; max-height: 50vh; overflow: auto; white-space: pre-wrap; line-height: 20px; font-size: 12px; margin: 0; }
+.review-sql { min-width: 0; }
+.review-sql p { margin-bottom: 6px; font-size: 12px; }
+.update-review pre { padding: 12px; border: 1px solid var(--line); background: var(--surface-1); border-radius: 4px; max-height: 50vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 20px; font-size: 12px; margin: 0; }
 .dropdown { position: relative; width: 100%; min-width: 0; }
 .dropdown-trigger { width: 100%; min-width: 0; justify-content: flex-start; }
 .dropdown-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -85,7 +85,7 @@ Changing modes takes effect on the next transaction. For commands such as `VACUU
 
 You can also run `BEGIN`, `COMMIT`/`END` and `ROLLBACK` in the editor. The transaction banner shows elapsed time and offers **Commit** and **Rollback**. Results show whether writes have committed or are pending. History records statements as they finish, including transaction commands and reviewed edits. Entries from the same transaction can be expanded as a group. Groups opened by Smart commit use that label.
 
-The banner totals row inserts, updates and deletes reported by PostgreSQL and counts the tables involved. Totals refresh after each completed write and include operations undone by a savepoint rollback.
+The banner totals row inserts, updates and deletes reported by PostgreSQL and counts the tables involved. Totals refresh after each completed write and include changes made by database triggers and operations undone by a savepoint rollback.
 
 Cancel sends PostgreSQL's cancellation signal. An unresponsive connection is closed rather than returned to the pool. If the app cannot confirm cancellation, it reports an unknown write/commit outcome; check the database before retrying that operation.
 
@@ -111,7 +111,11 @@ Drag the divider to resize the Cell details sidebar. The width is saved.
 
 Paste text into a selected cell with `Cmd/Ctrl+V` to stage the change for review. Pasting into a foreign-key cell searches the referenced rows so you can choose one from the picker.
 
-Stage values in the cell inspector, then review the generated SQL before applying. Updates identify rows by their original primary or unique key. **Only if unchanged** is on by default and requires the edited cells to still match their original values. Turn it off to overwrite the edited cells by row key. The backend revalidates column and key metadata for writes. **Set NULL** changes the draft only. You still need to stage it, and non-nullable columns disable the shortcut.
+Stage values in the cell inspector, then review the generated SQL before applying. Updates identify rows by their original primary or unique key. **Only if unchanged** is on by default and requires the edited cells to still match their original values. Turn it off to overwrite the edited cells by row key. **Set NULL** changes the draft only. You still need to stage it, and non-nullable columns disable the shortcut.
+
+The preview shows the updates, transaction commands and savepoints for a successful apply. Catabase uses a direct `UPDATE` for each edited row. It displays the values inline just as in **History** and sends them to PostgreSQL as bound parameters. For `json` and `json[]` columns, **Only if unchanged** compares the original values using `jsonb` and `jsonb[]`.
+
+Before the first update, Catabase checks the connection, transaction, source columns, row keys and SQL for the entire batch against the preview. If they no longer match, the edits stay staged for review. On failure, History can also show rollback commands.
 
 Foreign-key cells use a searchable picker of existing rows rather than free-form input. Choices include a compact row preview and key; the first 50 matches are shown. Composite picks stage all projected components together. An incomplete composite selection explains which columns are missing. These previews show committed rows, not uncommitted changes in a manual transaction.
 
@@ -151,7 +155,9 @@ Use the copy menu in History or expand **Executed SQL** under a result to copy a
 
 **Activity** in the workspace navigation shows the latest 50 SQL entries alongside recent clipboard writes, connection checks and schema loads. The newest entries appear at the bottom. Scroll up to review earlier entries and use the filter below the log to choose a category. Select and copy the text for one line per entry, or use **Copy log** to copy the visible activity. Use **Clear log** to start a fresh Activity view for all categories. Earlier SQL and saved results remain available in **History**. Select an entry’s category label for its actions. Clipboard entries record the operation and its outcome. Catabase keeps the most recent 200 app activity entries on this device.
 
-The Results pane shows a live progress log for running queries and page loads. It includes the time spent on each step, from preparing SQL and resolving result types through fetching rows and saving History. In **Activity**, choose **Query progress** to review or copy the recorded steps for each execution, including interrupted runs after an app restart.
+The Results pane shows a live progress log for running queries and page loads. When a statement returns no rows, **Grid** keeps the log visible. Open **Details** on any live result to see each step's start time, offset and duration. The final line reports the number of rows returned or changed when available. Batch results share the timing of the batch and show the count for the selected statement. Check the transaction status to see whether changes are pending or committed.
+
+In **Activity**, choose **Query progress** to review or copy the recorded steps for each execution, including interrupted runs after an app restart.
 
 New entries show the SQL sent to PostgreSQL, including any automatic `LIMIT` and `OFFSET` clauses. Earlier entries keep the SQL recorded at the time.
 

@@ -1,8 +1,10 @@
 import type { editor } from 'monaco-editor';
+import type { QueryActivity } from './queryProgress';
 import type { AppError, ExecutionTarget, HistoryEntry, QueryResult, SkippedHistorySnapshot } from './types';
 
 export interface ResultContext {
   execution: ExecutionTarget;
+  activity?: QueryActivity;
   executedSql?: string;
   fromBatch?: boolean;
   batchStatementsReplayable?: boolean;

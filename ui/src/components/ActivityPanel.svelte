@@ -4,7 +4,7 @@
   import Dropdown from './Dropdown.svelte';
   import { activityLog, clearActivityLog } from '../lib/activity';
   import type { ActivityCategory, ActivityEvent } from '../lib/activity';
-  import { activityCategoryLabels, activitySummary, executionSummary, formatActivityLine, formatExecutionLog, logTimestamp } from '../lib/executionLog';
+  import { activityCategoryLabels, activitySummary, displayTime, executionSummary, formatActivityLine, formatExecutionLog, logTimestamp } from '../lib/executionLog';
   import { api, errorMessage } from '../lib/ipc';
   import type { HistoryEntry } from '../lib/types';
 
@@ -141,15 +141,6 @@
 
   function connectionLabel(entry: HistoryEntry, labels: Record<string, string>): string {
     return labels[entry.connectionId ?? ''] ?? 'Unavailable connection';
-  }
-
-  const timeFormat = new Intl.DateTimeFormat(undefined, {
-    hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3, hourCycle: 'h23'
-  });
-
-  function displayTime(timestamp: string) {
-    const date = new Date(timestamp);
-    return Number.isFinite(date.getTime()) ? timeFormat.format(date) : timestamp;
   }
 </script>
 

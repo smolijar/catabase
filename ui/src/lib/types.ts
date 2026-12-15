@@ -1,3 +1,5 @@
+import type { QueryProgressStep } from './queryProgress';
+
 export interface AppError {
   message: string;
   severity?: string | null;
@@ -7,6 +9,7 @@ export interface AppError {
   position?: number | null;
   connectionFailure?: 'connect' | 'closed' | null;
   statements?: BatchStatement[];
+  progress?: QueryProgressStep[];
 }
 
 export interface ConnectionFields {
@@ -57,7 +60,7 @@ export interface CommitFeedback {
   outcome: CommitOutcome;
   transactionId: string | null;
   affectedRows: number | null;
-  rowVerb: 'affected' | 'deleted' | 'updated' | null;
+  rowVerb: 'affected' | 'deleted' | 'inserted' | 'updated' | null;
 }
 
 export interface TxCompletion {
@@ -101,12 +104,14 @@ export interface BatchStatement {
   statement: StatementRange;
   executedSql?: string;
   result: QueryResult | null;
+  rowVerb?: CommitFeedback['rowVerb'];
   durationMs: number;
   historyEntryId: number | null;
   skippedHistorySnapshot?: SkippedHistorySnapshot;
 }
 
 export interface QueryExecution extends QueryResult {
+  progress?: QueryProgressStep[];
   statements?: BatchStatement[];
   batchStatementsReplayable?: boolean;
   skippedHistorySnapshot?: SkippedHistorySnapshot;
@@ -145,6 +150,20 @@ export interface RowUpdate {
   defaultColumns?: string[];
   original: Record<string, unknown>;
   overwriteChangedCells?: boolean;
+}
+
+export interface EditContext {
+  connectionId: string;
+  connectionUpdatedAt: string;
+  transactionId: string | null;
+  commitMode: CommitMode;
+}
+
+export interface RowUpdatePreview {
+  context: EditContext;
+  statements: string[];
+  id: string;
+  source: Record<string, [number, number, number]>;
 }
 
 export interface ApplyUpdatesResult {

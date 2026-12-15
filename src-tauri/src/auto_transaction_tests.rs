@@ -227,22 +227,36 @@ async fn reviewed_edits_use_savepoints_inside_automatic_transaction_until_commit
         original: original.rows[0].as_object().unwrap().clone(),
         values: json!({"note": "reviewed"}).as_object().unwrap().clone(),
     };
+    let context = EditContext {
+        connection_id: active.id.clone(),
+        connection_updated_at: active.updated_at.clone(),
+        transaction_id: Some(session.history_id.clone()),
+        commit_mode: CommitMode::Smart,
+    };
+    let updates = [update];
+    let preview = catabase_core::row_updates::preview_row_updates(
+        &updates,
+        &original.columns,
+        &original.row_keys[0],
+        context.clone(),
+    )?;
+    let reviewed = preview.validate(&context, &updates)?;
     let result = cancellation
         .run(
             &session.client,
             false,
-            apply_rows(
-                &session.client,
-                &[update],
-                true,
-                cancellation.flag(),
-                Some(&history),
-            ),
+            reviewed.apply(&session.client, true, cancellation.flag(), Some(&history)),
         )
         .await?;
     assert!(result.in_transaction);
     let entries = storage.history_transaction_page(&session.history_id, 0, 50)?;
     assert_eq!(entries.total, 5);
+    assert!(
+        entries.entries[2..]
+            .iter()
+            .map(|entry| &entry.query)
+            .eq(&preview.statements)
+    );
     assert!(entries.entries[2].query.starts_with("SAVEPOINT "));
     assert!(entries.entries[3].query.starts_with("UPDATE "));
     assert!(entries.entries[4].query.starts_with("RELEASE SAVEPOINT "));

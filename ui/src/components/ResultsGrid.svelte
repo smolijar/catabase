@@ -7,6 +7,8 @@
   import CellValueEditor from './CellValueEditor.svelte';
   import ActionMenu from './ActionMenu.svelte';
   import PaneResizer from './PaneResizer.svelte';
+  import QueryProgressLog from './QueryProgressLog.svelte';
+  import type { QueryActivity } from '../lib/queryProgress';
   import ResultRowCount from './ResultRowCount.svelte';
   import type { ResultCountAction } from './ResultRowCount.svelte';
   import { copyText, readClipboardText } from '../lib/clipboard';
@@ -19,6 +21,7 @@
   import type { CellEdit } from '../lib/workspace';
 
   export let result: QueryResult | null;
+  export let activity: QueryActivity | undefined = undefined;
   export let hasDetails = false;
   export let editableColumns: string[] = [];
   export let editDisabledReason = '';
@@ -76,7 +79,7 @@
   const views = [
     { id: 'grid', label: 'Grid', title: 'Grid view (Tab from a record value)' },
     { id: 'record', label: 'Record', title: 'Record view (Tab from a grid cell)' },
-    { id: 'details', label: 'Details', title: 'Result statistics and executed SQL' }
+    { id: 'details', label: 'Details', title: 'Result statistics, activity log and executed SQL' }
   ] as const;
   let inspectorCell: InspectedCell | null = null;
   let inspectorSource: InspectorSource | null = null;
@@ -836,6 +839,8 @@
           {:else if canLoadMore}<span>{recordMode ? 'Switch to Grid to load more' : 'Scroll down to load more'}</span>{/if}
         </footer>
       {/if}
+    {:else if result && activity}
+      <QueryProgressLog {...activity} />
     {:else}
       {@render children?.()}
     {/if}

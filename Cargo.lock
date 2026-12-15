@@ -565,6 +565,7 @@ dependencies = [
 name = "catabase-core"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "chrono",
  "deadpool-postgres",
  "fallible-iterator 0.2.0",

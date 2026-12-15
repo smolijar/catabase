@@ -17,6 +17,8 @@ pub struct BatchStatement {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub executed_sql: Option<String>,
     pub result: Option<QueryResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row_verb: Option<&'static str>,
     pub duration_ms: u128,
     pub history_entry_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -284,6 +286,7 @@ impl StatementObserver for StatementHistory<'_> {
                 statement: statement.clone(),
                 executed_sql: (sql != statement.text).then(|| sql.to_owned()),
                 result: Some(std::mem::replace(result, summary)),
+                row_verb: crate::sql::row_change_verb(&statement.text),
                 duration_ms,
                 history_entry_id,
                 skipped_history_snapshot,
@@ -309,6 +312,7 @@ impl StatementObserver for StatementHistory<'_> {
                 statement: statement.clone(),
                 executed_sql: (sql != statement.text).then(|| sql.to_owned()),
                 result: None,
+                row_verb: None,
                 duration_ms,
                 history_entry_id,
                 skipped_history_snapshot: None,
@@ -386,6 +390,31 @@ mod tests {
         assert_eq!(
             storage.history_transaction_page(&id, 0, 50).unwrap().total,
             4
+        );
+    }
+
+    #[test]
+    fn batch_results_keep_their_own_row_counts_and_verbs() {
+        let storage = Storage::in_memory().unwrap();
+        let notify = |saved: Result<(), CoreError>| saved.unwrap();
+        let history = StatementHistory::new(&storage, "docker", &notify).collect_batch_results();
+        let ranges =
+            crate::split_statements("UPDATE cats SET age = 1; SELECT 1; DELETE FROM cats;");
+        for (statement, count) in ranges.iter().zip([4, 1, 0]) {
+            history.started(&statement.text);
+            history.batch_result(
+                statement,
+                &statement.text,
+                &mut QueryResult::command(count, 2),
+            );
+        }
+        let batch = history.take_batch_results();
+        assert_eq!(
+            batch
+                .iter()
+                .map(|item| (item.row_verb, item.result.as_ref().unwrap().row_count))
+                .collect::<Vec<_>>(),
+            [(Some("updated"), 4), (None, 1), (Some("deleted"), 0)]
         );
     }
 

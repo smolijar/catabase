@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
+  import QueryProgressLog from './QueryProgressLog.svelte';
   import ResultRowCount from './ResultRowCount.svelte';
   import type { ResultCountAction } from './ResultRowCount.svelte';
   import SqlPreview from './SqlPreview.svelte';
@@ -33,6 +34,12 @@
       {#if context.snapshot}<div><dt>Source</dt><dd>Query history · read only</dd></div>{/if}
     </dl>
   </section>
+  {#if context.activity && (result || context.activity.failed)}
+    <section aria-labelledby="result-activity-heading">
+      <h3 id="result-activity-heading">{context.fromBatch ? 'Batch activity log' : 'Activity log'}</h3>
+      <QueryProgressLog {...context.activity} embedded />
+    </section>
+  {/if}
   <section aria-labelledby="result-sql-heading">
     <div class="details-heading">
       <h3 id="result-sql-heading">Executed SQL</h3>
@@ -49,7 +56,7 @@
   .result-details { display: grid; gap: 14px; padding: 12px; }
   .details-heading { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 6px; margin-bottom: 7px; }
   h3 { margin: 0; font-size: 12px; font-weight: 600; }
-  #result-statistics-heading { margin-bottom: 7px; }
+  #result-statistics-heading, #result-activity-heading { margin-bottom: 7px; }
   button { min-height: 22px; padding: 1px 6px; font-size: 11px; }
   dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px 12px; margin: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 4px; }
   dt { color: var(--ink-muted); font-size: 10px; line-height: 15px; }
