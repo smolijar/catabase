@@ -85,6 +85,8 @@ Changing modes takes effect on the next transaction. For commands such as `VACUU
 
 You can also run `BEGIN`, `COMMIT`/`END` and `ROLLBACK` in the editor. The transaction banner shows elapsed time and offers **Commit** and **Rollback**. Results show whether writes have committed or are pending. History records statements as they finish, including transaction commands and reviewed edits. Entries from the same transaction can be expanded as a group. Groups opened by Smart commit use that label.
 
+**Settings → Commit mode → Automatically roll back failed transactions** is off by default. When enabled, if PostgreSQL blocks further queries after an error, Catabase runs `ROLLBACK` and discards all uncommitted changes in that transaction, including earlier successful writes. This applies to transactions opened with `BEGIN` too. You can run your next query immediately. The original error stays visible and History records the rollback. If a cell edit recovers through a savepoint, the transaction stays open.
+
 The banner totals row inserts, updates and deletes reported by PostgreSQL and counts the tables involved. Totals refresh after each completed write and include changes made by database triggers and operations undone by a savepoint rollback.
 
 Cancel sends PostgreSQL's cancellation signal. An unresponsive connection is closed rather than returned to the pool. If the app cannot confirm cancellation, it reports an unknown write/commit outcome; check the database before retrying that operation.

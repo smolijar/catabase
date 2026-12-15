@@ -44,6 +44,7 @@ export interface ConnectionRecord extends ConnectionFields {
 export interface Settings {
   poolSize: number;
   commitMode: CommitMode;
+  autoRollbackFailedTransactions: boolean;
   resultLimits: ResultLimits;
 }
 
@@ -66,6 +67,7 @@ export interface CommitFeedback {
 export interface TxCompletion {
   id: string;
   outcome: Exclude<CommitOutcome, 'pending'>;
+  autoRolledBack?: boolean;
 }
 
 export interface ColumnMeta {

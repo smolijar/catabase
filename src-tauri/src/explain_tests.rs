@@ -1,5 +1,5 @@
-//! Opt-in checks use only the guarded zenbase docker connection and temporary
-//! tables from the shared fixture. They never upload a plan or change app data.
+//! Opt-in checks use the same local temporary tables as the transaction tests.
+//! They never upload a plan or change app data.
 use super::*;
 use crate::auto_transaction_tests::fixture_pool;
 use catabase_core::DEFAULT_EXPLAIN_PREAMBLE;
@@ -29,7 +29,7 @@ fn explain_requires_the_reviewed_transaction_context() {
 }
 
 #[tokio::test]
-#[ignore = "requires explicit CATABASE_TEST_CONNECTION_STORE for saved zenbase docker"]
+#[ignore = "requires a local PostgreSQL fixture in docs/development.md"]
 async fn two_runs_return_second_plan_and_skip_automatic_transactions() -> Result<(), Box<dyn Error>>
 {
     let (active, pool) = fixture_pool().await?;
@@ -88,7 +88,7 @@ async fn two_runs_return_second_plan_and_skip_automatic_transactions() -> Result
 }
 
 #[tokio::test]
-#[ignore = "requires explicit CATABASE_TEST_CONNECTION_STORE for saved zenbase docker"]
+#[ignore = "requires a local PostgreSQL fixture in docs/development.md"]
 async fn explain_preserves_each_selected_statements_limits() -> Result<(), Box<dyn Error>> {
     let (active, pool) = fixture_pool().await?;
     let client = checkout_pool_client(&pool).await?;
@@ -119,7 +119,7 @@ async fn explain_preserves_each_selected_statements_limits() -> Result<(), Box<d
 }
 
 #[tokio::test]
-#[ignore = "requires explicit CATABASE_TEST_CONNECTION_STORE for saved zenbase docker"]
+#[ignore = "requires a local PostgreSQL fixture in docs/development.md"]
 async fn explain_reuses_existing_transaction_and_can_return_text_plan() -> Result<(), Box<dyn Error>>
 {
     let (active, pool) = fixture_pool().await?;
@@ -170,7 +170,7 @@ async fn explain_reuses_existing_transaction_and_can_return_text_plan() -> Resul
 }
 
 #[tokio::test]
-#[ignore = "requires explicit CATABASE_TEST_CONNECTION_STORE for saved zenbase docker"]
+#[ignore = "requires a local PostgreSQL fixture in docs/development.md"]
 async fn explain_can_cancel_first_or_second_run_without_starting_more_work()
 -> Result<(), Box<dyn Error>> {
     for cancel_run in [1, 2] {

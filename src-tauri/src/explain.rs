@@ -235,10 +235,7 @@ pub(super) async fn explain_query(
             } else {
                 Ok(())
             };
-            if must_discard(&result) || counts.is_err() || session.client.is_closed() {
-                discard_transaction(&app, &state, &mut tx);
-                invalidate_pool_reflection(&state, &active.id).await;
-            }
+            update_held_transaction(&app, &state, &mut tx, &history, &result, counts).await;
             result
         } else {
             let client = cancellation.setup(checkout_pool_client(&pool.pool)).await?;
@@ -257,7 +254,6 @@ pub(super) async fn explain_query(
         // Database routing remains locked across both passes, but uploading a
         // completed plan must not hold a database client or transaction lock.
         drop(tx);
-        let _ = app.emit("tx-changed", tx_status_inner(&state).await);
         let local = local?;
         let mut result = ExplainResult {
             plan: local.plan,

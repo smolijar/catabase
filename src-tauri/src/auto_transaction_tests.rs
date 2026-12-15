@@ -1,6 +1,5 @@
-//! Explicitly opted-in native transaction tests. Only the saved localhost
-//! `zenbase docker` connection is permitted. All writes use session-local
-//! temporary tables; the application's storage is opened read-only.
+//! Opt-in tests use the disposable PostgreSQL fixture or the saved localhost
+//! `zenbase docker` connection. All writes use session-local temporary tables.
 use super::*;
 
 use std::error::Error;
@@ -43,7 +42,18 @@ fn docker_fields() -> Result<ConnectionFields, Box<dyn Error>> {
 }
 
 pub(super) async fn fixture_pool() -> Result<(ConnectionRecord, PgPool), Box<dyn Error>> {
-    let fields = docker_fields()?;
+    let fields = if let Ok(port) = std::env::var("CATABASE_TEST_POSTGRES_PORT") {
+        ConnectionFields {
+            host: "127.0.0.1".into(),
+            port: port.parse()?,
+            database: "catabase_test".into(),
+            username: "catabase_test".into(),
+            password: Some("catabase_test".into()),
+            ..ConnectionFields::default()
+        }
+    } else {
+        docker_fields()?
+    };
     let pool = create_pool(&fields, 1)?;
     let client = checkout_pool_client(&pool).await?;
     client
@@ -116,7 +126,145 @@ async fn execute_held(
 }
 
 #[tokio::test]
-#[ignore = "requires explicit CATABASE_TEST_CONNECTION_STORE for the saved zenbase docker connection"]
+#[ignore = "requires a local PostgreSQL fixture in docs/development.md"]
+async fn failed_transactions_require_manual_rollback_by_default() -> Result<(), Box<dyn Error>> {
+    let (active, pool) = fixture_pool().await?;
+    let storage = Storage::in_memory()?;
+    let notify = |saved: Result<(), CoreError>| saved.unwrap();
+    let history = StatementHistory::new(&storage, &active.id, &notify);
+    let reflection = ReflectionCache::default();
+    let cancellation = QueryCancellation::default();
+    let run = query_run(&history, &active, &pool, &reflection, "BEGIN");
+    let (session, _) =
+        begin_transaction_session(&storage, &run, "BEGIN", false, &cancellation).await?;
+    execute_held(&session, &history, &cancellation, "SELECT 1 / 0")
+        .await
+        .unwrap_err();
+    let mut tx = Some(session);
+    assert!(
+        rollback_failed_transaction(&storage, &mut tx, &history)
+            .await
+            .is_none()
+    );
+    let session = tx.unwrap();
+    assert!(transaction_is_aborted(&session.client).await?);
+    assert_eq!(
+        storage
+            .history_transaction_page(&session.history_id, 0, 50)?
+            .total,
+        2
+    );
+    execute_transaction_end(&session, "ROLLBACK", &history, &cancellation).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a local PostgreSQL fixture in docs/development.md"]
+async fn automatic_rollback_undoes_prior_writes_and_preserves_the_original_error()
+-> Result<(), Box<dyn Error>> {
+    let (active, pool) = fixture_pool().await?;
+    let storage = Storage::in_memory()?;
+    storage.set_auto_rollback_failed_transactions(true)?;
+    let notify = |saved: Result<(), CoreError>| saved.unwrap();
+    let reflection = ReflectionCache::default();
+    for (automatic, sql) in [
+        (false, "SELECT 1 / 0"),
+        (true, "SELECT 1; SELECT 1 / 0; SELECT 2"),
+    ] {
+        let history = StatementHistory::new(&storage, &active.id, &notify).collect_batch_results();
+        let cancellation = QueryCancellation::default();
+        let run = query_run(&history, &active, &pool, &reflection, sql);
+        let (session, _) =
+            begin_transaction_session(&storage, &run, "BEGIN", automatic, &cancellation).await?;
+        let id = session.history_id.clone();
+        execute_held(
+            &session,
+            &history,
+            &cancellation,
+            "UPDATE catabase_auto_transaction_probe SET value = 99",
+        )
+        .await?;
+        let error = execute_held(&session, &history, &cancellation, sql)
+            .await
+            .unwrap_err();
+        let mut tx = Some(session);
+        let completion = rollback_failed_transaction(&storage, &mut tx, &history)
+            .await
+            .unwrap();
+        assert!(tx.is_none());
+        assert_eq!(completion.id, id);
+        assert!(matches!(completion.outcome, CommitOutcome::RolledBack));
+        assert!(completion.auto_rolled_back);
+        assert_eq!(error.pg_info().unwrap().code.as_deref(), Some("22012"));
+        let entries = storage.history_transaction_page(&id, 0, 50)?.entries;
+        assert_eq!(entries.last().unwrap().query, "ROLLBACK");
+        assert!(entries[entries.len() - 2].is_error);
+        assert_eq!(entries.len(), if automatic { 5 } else { 4 });
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.transaction.as_ref().unwrap().status == "rolledBack")
+        );
+        if automatic {
+            // Neither cleanup nor unexecuted SQL belongs in the editor's result tabs.
+            assert_eq!(history.take_batch_results().len(), 2);
+        }
+        let client = checkout_pool_client(&pool).await?;
+        let value: i32 = client
+            .query_one("SELECT value FROM catabase_auto_transaction_probe", &[])
+            .await?
+            .get(0);
+        assert_eq!(value, 10);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a local PostgreSQL fixture in docs/development.md"]
+async fn automatic_rollback_preserves_changes_after_savepoint_recovery()
+-> Result<(), Box<dyn Error>> {
+    let (active, pool) = fixture_pool().await?;
+    let storage = Storage::in_memory()?;
+    storage.set_auto_rollback_failed_transactions(true)?;
+    let notify = |saved: Result<(), CoreError>| saved.unwrap();
+    let history = StatementHistory::new(&storage, &active.id, &notify);
+    let reflection = ReflectionCache::default();
+    let cancellation = QueryCancellation::default();
+    let run = query_run(&history, &active, &pool, &reflection, "BEGIN");
+    let (session, _) =
+        begin_transaction_session(&storage, &run, "BEGIN", true, &cancellation).await?;
+    session
+        .client
+        .batch_execute("UPDATE catabase_auto_transaction_probe SET value = 99; SAVEPOINT edit")
+        .await?;
+    session
+        .client
+        .batch_execute("SELECT 1 / 0")
+        .await
+        .unwrap_err();
+    session
+        .client
+        .batch_execute("ROLLBACK TO SAVEPOINT edit; RELEASE SAVEPOINT edit")
+        .await?;
+    let mut tx = Some(session);
+    assert!(
+        rollback_failed_transaction(&storage, &mut tx, &history)
+            .await
+            .is_none()
+    );
+    let session = tx.unwrap();
+    let value: i32 = session
+        .client
+        .query_one("SELECT value FROM catabase_auto_transaction_probe", &[])
+        .await?
+        .get(0);
+    assert_eq!(value, 99);
+    execute_transaction_end(&session, "ROLLBACK", &history, &cancellation).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a local PostgreSQL fixture in docs/development.md"]
 async fn automatic_begin_keeps_cte_writes_uncommitted_and_records_each_statement()
 -> Result<(), Box<dyn Error>> {
     let (active, pool) = fixture_pool().await?;
@@ -199,7 +347,7 @@ async fn automatic_begin_keeps_cte_writes_uncommitted_and_records_each_statement
 }
 
 #[tokio::test]
-#[ignore = "requires explicit CATABASE_TEST_CONNECTION_STORE for the saved zenbase docker connection"]
+#[ignore = "requires a local PostgreSQL fixture in docs/development.md"]
 async fn reviewed_edits_use_savepoints_inside_automatic_transaction_until_commit()
 -> Result<(), Box<dyn Error>> {
     let (active, pool) = fixture_pool().await?;
@@ -280,7 +428,7 @@ async fn reviewed_edits_use_savepoints_inside_automatic_transaction_until_commit
 }
 
 #[tokio::test]
-#[ignore = "requires explicit CATABASE_TEST_CONNECTION_STORE for the saved zenbase docker connection"]
+#[ignore = "requires a local PostgreSQL fixture in docs/development.md"]
 async fn same_cancellation_signal_prevents_write_after_automatic_begin()
 -> Result<(), Box<dyn Error>> {
     let (active, pool) = fixture_pool().await?;
@@ -315,7 +463,7 @@ async fn same_cancellation_signal_prevents_write_after_automatic_begin()
 }
 
 #[tokio::test]
-#[ignore = "requires explicit CATABASE_TEST_CONNECTION_STORE for the saved zenbase docker connection"]
+#[ignore = "requires a local PostgreSQL fixture in docs/development.md"]
 async fn failed_begin_detaches_its_client_and_records_interrupted_transaction()
 -> Result<(), Box<dyn Error>> {
     let (active, pool) = fixture_pool().await?;
@@ -358,7 +506,7 @@ async fn failed_begin_detaches_its_client_and_records_interrupted_transaction()
 }
 
 #[tokio::test]
-#[ignore = "requires explicit CATABASE_TEST_CONNECTION_STORE for the saved zenbase docker connection"]
+#[ignore = "requires a local PostgreSQL fixture in docs/development.md"]
 async fn commit_modes_route_reads_writes_and_existing_sessions() -> Result<(), Box<dyn Error>> {
     let (active, pool) = fixture_pool().await?;
     let storage = Storage::in_memory()?;
@@ -517,7 +665,7 @@ async fn commit_modes_route_reads_writes_and_existing_sessions() -> Result<(), B
 }
 
 #[tokio::test]
-#[ignore = "requires explicit CATABASE_TEST_CONNECTION_STORE for the saved zenbase docker connection"]
+#[ignore = "requires a local PostgreSQL fixture in docs/development.md"]
 async fn transaction_activity_counts_row_operations_across_tables() -> Result<(), Box<dyn Error>> {
     use catabase_core::TransactionTableActivity;
 
@@ -624,7 +772,7 @@ async fn transaction_activity_counts_row_operations_across_tables() -> Result<()
 }
 
 #[tokio::test]
-#[ignore = "requires explicit CATABASE_TEST_CONNECTION_STORE for the saved zenbase docker connection"]
+#[ignore = "requires a local PostgreSQL fixture in docs/development.md"]
 async fn commit_errors_distinguish_rollback_from_a_failed_open_transaction()
 -> Result<(), Box<dyn Error>> {
     let (active, pool) = fixture_pool().await?;

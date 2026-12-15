@@ -54,6 +54,7 @@ export const api = {
   buildConnectionUrl: (fields: ConnectionFields) => invoke<string>('build_connection_url', { fields }),
   getSettings: () => invoke<Settings>('get_settings'),
   setCommitMode: (mode: CommitMode) => invoke<CommitMode>('set_commit_mode', { mode }),
+  setAutoRollbackFailedTransactions: (enabled: boolean) => invoke<boolean>('set_auto_rollback_failed_transactions', { enabled }),
   setPoolSize: (poolSize: number) => invoke<number>('set_pool_size', { poolSize }),
   setResultLimits: (limits: ResultLimits) => invoke<ResultLimits>('set_result_limits', { limits }),
   splitSql: (sql: string, editorBoundaries = true) => invoke<StatementRange[]>('split_sql', { sql, editorBoundaries }),

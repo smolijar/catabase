@@ -86,6 +86,10 @@ In another terminal, run the regression against that instance.
 ```sh
 CATABASE_TEST_POSTGRES_PORT=55432 \
   cargo test --locked -p catabase-core --test query_regression -- --ignored
+
+# Test native transaction handling (including automatic rollback) and Explain.
+CATABASE_TEST_POSTGRES_PORT=55432 \
+  cargo test --locked -p catabase --lib -- --ignored --test-threads=1 auto_transaction_tests explain::tests
 ```
 
 ### Opt-in integration tests
@@ -97,7 +101,7 @@ CATABASE_TEST_CONNECTION_STORE="/path/to/catabase.sqlite3" \
   cargo test -p catabase-core --test reflection_docker -- --ignored --nocapture
 ```
 
-The native transaction suite uses the same guarded Docker connection and session-local temporary tables. It checks commit-mode routing, transaction reuse and completion, reviewed edits, cancellation and history.
+Without `CATABASE_TEST_POSTGRES_PORT`, the native transaction suite uses the same guarded Docker connection and session-local temporary tables. It checks commit-mode routing, transaction reuse and completion, reviewed edits, cancellation and history.
 
 ```sh
 CATABASE_TEST_CONNECTION_STORE="/path/to/catabase.sqlite3" \

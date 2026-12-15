@@ -120,6 +120,8 @@ pub struct Settings {
     pub pool_size: u32,
     pub commit_mode: CommitMode,
     #[serde(default)]
+    pub auto_rollback_failed_transactions: bool,
+    #[serde(default)]
     pub result_limits: ResultLimits,
 }
 
@@ -410,6 +412,12 @@ impl Storage {
         Ok(Settings {
             pool_size,
             commit_mode,
+            auto_rollback_failed_transactions: setting_value(
+                &conn,
+                "auto_rollback_failed_transactions",
+            )?
+            .as_deref()
+                == Some("true"),
             result_limits: load_result_limits(&conn)?,
         })
     }
@@ -446,6 +454,15 @@ impl Storage {
             "INSERT INTO settings (key, value) VALUES ('commit_mode', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![mode.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_auto_rollback_failed_transactions(&self, enabled: bool) -> Result<(), CoreError> {
+        self.lock()?.execute(
+            "INSERT INTO settings (key, value) VALUES ('auto_rollback_failed_transactions', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [enabled.to_string()],
         )?;
         Ok(())
     }
@@ -1826,6 +1843,29 @@ mod tests {
 
         assert_eq!(settings.pool_size, 5);
         assert_eq!(settings.commit_mode, CommitMode::Smart);
+        assert!(!settings.auto_rollback_failed_transactions);
+    }
+
+    #[test]
+    fn failed_transaction_rollback_is_opt_in_and_persists_independently_of_commit_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.sqlite3");
+        let storage = Storage::open(&path).unwrap();
+        storage.set_commit_mode(CommitMode::Manual).unwrap();
+        assert!(
+            !storage
+                .get_settings()
+                .unwrap()
+                .auto_rollback_failed_transactions
+        );
+        for enabled in [true, false] {
+            storage
+                .set_auto_rollback_failed_transactions(enabled)
+                .unwrap();
+            let settings = Storage::open(&path).unwrap().get_settings().unwrap();
+            assert_eq!(settings.auto_rollback_failed_transactions, enabled);
+            assert_eq!(settings.commit_mode, CommitMode::Manual);
+        }
     }
 
     #[test]

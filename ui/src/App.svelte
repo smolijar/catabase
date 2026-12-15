@@ -258,7 +258,7 @@
     Date.now,
     id => { if (connectedIds.has(id) && !failedConnectionIds.includes(id)) failedConnectionIds = [...failedConnectionIds, id]; }
   );
-  let settings: Settings = { poolSize: 5, commitMode: 'smart', resultLimits: DEFAULT_RESULT_LIMITS };
+  let settings: Settings = { poolSize: 5, commitMode: 'smart', autoRollbackFailedTransactions: false, resultLimits: DEFAULT_RESULT_LIMITS };
   let poolStats: ConnectionStats | null = null;
   let poolStatsConnectionId: string | null = null;
   let poolStatsRequest = 0;
@@ -1298,7 +1298,7 @@
   async function loadSettings() {
     try {
       const saved = await api.getSettings();
-      settings = { ...saved, resultLimits: saved.resultLimits ?? DEFAULT_RESULT_LIMITS };
+      settings = { ...saved, autoRollbackFailedTransactions: saved.autoRollbackFailedTransactions ?? false, resultLimits: saved.resultLimits ?? DEFAULT_RESULT_LIMITS };
       poolSizeInput = settings.poolSize;
     } catch (error) {
       flash(`Settings unavailable: ${errorMessage(error)}`);
@@ -2091,6 +2091,21 @@
     }
   }
 
+  async function setAutoRollbackFailedTransactions(enabled: boolean) {
+    if (!workspaceLoaded || closingWorkspace || operation || queryPreparing || connectionMutation) return;
+    const previous = settings.autoRollbackFailedTransactions;
+    connectionMutation = 'Saving rollback preference…';
+    settings = { ...settings, autoRollbackFailedTransactions: enabled };
+    try {
+      await api.setAutoRollbackFailedTransactions(enabled);
+    } catch (error) {
+      settings = { ...settings, autoRollbackFailedTransactions: previous };
+      flash(`Could not save rollback preference. ${errorMessage(error)}`, true);
+    } finally {
+      connectionMutation = null;
+    }
+  }
+
   async function savePoolSize() {
     if (operation || connectionMutation) return;
     connectionMutation = 'Updating connection pool…';
@@ -2140,6 +2155,9 @@
       transactionActivityOpen = false;
     }
     if (next.completion) {
+      if (next.completion.autoRolledBack) {
+        flash('Transaction rolled back automatically. All pending changes in this transaction were discarded.', true);
+      }
       const liveIds = new Set(tabs.flatMap(tab => tab.results).map(item => item.data?.commitFeedback?.transactionId));
       txCompletions = new Map([...txCompletions].filter(([id]) => liveIds.has(id))).set(next.completion.id, next.completion);
     }
@@ -3052,6 +3070,10 @@
             <div class="settings-card-head"><strong>Commit mode</strong></div>
             <CommitModeSelect mode={settings.commitMode} disabled={!workspaceLoaded || running || Boolean(connectionMutation) || closingWorkspace} onChange={setCommitMode} />
             <p>Changing mode applies when the next transaction opens.</p>
+            <Switch label="Automatically roll back failed transactions" checked={settings.autoRollbackFailedTransactions}
+              disabled={!workspaceLoaded || running || queryPreparing || Boolean(connectionMutation) || closingWorkspace}
+              onChange={setAutoRollbackFailedTransactions} />
+            <p>If PostgreSQL aborts a transaction, discard all its uncommitted changes so you can run the next query.</p>
           </section>
           <ResultLimitSettings limits={settings.resultLimits} disabled={!workspaceLoaded || running || queryPreparing || Boolean(connectionMutation) || closingWorkspace} onSave={saveResultLimits} />
           <section class="settings-card">

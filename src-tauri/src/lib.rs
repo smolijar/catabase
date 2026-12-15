@@ -149,6 +149,8 @@ enum CommitOutcome {
 struct TxCompletion {
     id: String,
     outcome: CommitOutcome,
+    #[serde(default)]
+    auto_rolled_back: bool,
 }
 
 #[derive(Serialize)]
@@ -479,6 +481,18 @@ async fn set_commit_mode(
 }
 
 #[tauri::command]
+async fn set_auto_rollback_failed_transactions(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, AppError> {
+    let _workspace = state.updates.workspace_operation()?;
+    state
+        .storage
+        .set_auto_rollback_failed_transactions(enabled)?;
+    Ok(enabled)
+}
+
+#[tauri::command]
 async fn set_pool_size(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -783,26 +797,10 @@ async fn apply_row_updates(
             if let Err(error) = &result {
                 history.interrupted(error);
             }
-            let interrupted =
-                must_discard(&result) || counts.is_err() || session.client.is_closed();
-            if interrupted {
-                discard_transaction(&app, &state, &mut tx);
-                invalidate_pool_reflection(&state, &active.id).await;
-            } else if result.is_ok() {
-                let _ = app.emit("tx-changed", transaction_status(tx.as_ref()));
-            }
+            let outcome =
+                update_held_transaction(&app, &state, &mut tx, &history, &result, counts).await;
             result
-                .map(|result| {
-                    AppliedRows::new(
-                        result,
-                        if interrupted {
-                            CommitOutcome::Interrupted
-                        } else {
-                            CommitOutcome::Pending
-                        },
-                        Some(transaction_id),
-                    )
-                })
+                .map(|result| AppliedRows::new(result, outcome, Some(transaction_id)))
                 .map_err(AppError::from)
         } else {
             // Hold the transaction-state lock so another request cannot begin a
@@ -842,7 +840,6 @@ async fn apply_row_updates(
     }
     .await;
     state.cancels.lock().await.remove(&query_token);
-    let _ = app.emit("tx-changed", tx_status_inner(&state).await);
     outcome
 }
 
@@ -920,6 +917,7 @@ async fn tx_rollback(app: AppHandle, state: State<'_, AppState>) -> Result<TxSta
 
 #[tauri::command]
 async fn introspect_schema(
+    app: AppHandle,
     state: State<'_, AppState>,
     connection_id: Option<String>,
 ) -> Result<SchemaTree, AppError> {
@@ -927,16 +925,19 @@ async fn introspect_schema(
     let active = requested_connection(&state, connection_id.as_deref()).await?;
     // Reflect uncommitted DDL on the held transaction client, without borrowing
     // its one-client pool or publishing private metadata to the shared cache.
-    let tx = state.tx.lock().await;
+    let mut tx = state.tx.lock().await;
     if let Some(session) = tx
         .as_ref()
         .filter(|session| session.connection_id == active.id)
     {
-        return session
-            .reflection
-            .refresh(&session.client)
-            .await
-            .map_err(Into::into);
+        let result = session.reflection.refresh(&session.client).await;
+        if result.is_err() {
+            let notify = |saved| notify_history(&app, saved);
+            let history = StatementHistory::new(&state.storage, &active.id, &notify);
+            history.set_transaction(Some(session.history_id.clone()));
+            update_held_transaction(&app, &state, &mut tx, &history, &result, Ok(())).await;
+        }
+        return result.map_err(Into::into);
     }
     drop(tx);
     let pool = active_pool(&state, &active).await?;
@@ -1396,23 +1397,14 @@ async fn run_query_with_state(
                 } else {
                     Ok(())
                 };
-                let interrupted =
-                    must_discard(&result) || counts.is_err() || session.client.is_closed();
-                if interrupted {
-                    discard_transaction(app, state, &mut tx);
-                    invalidate_pool_reflection(state, &run.active.id).await;
-                }
-                drop(tx);
-                let _ = app.emit("tx-changed", tx_status_inner(state).await);
+                let outcome =
+                    update_held_transaction(app, state, &mut tx, run.history, &result, counts)
+                        .await;
                 return result.map(|result| {
                     if needs_transaction {
                         QueryExecution::with_commit_feedback(
                             result,
-                            if interrupted {
-                                CommitOutcome::Interrupted
-                            } else {
-                                CommitOutcome::Pending
-                            },
+                            outcome,
                             Some(transaction_id),
                             row_change_verb(run.sql),
                         )
@@ -1670,23 +1662,13 @@ async fn finish_tx_with_sql(
         }
     };
     let completion = if let Some(outcome) = ended {
-        let session = tx.take().expect("transaction was held during completion");
-        let status = match outcome {
-            CommitOutcome::Committed => "finished",
-            CommitOutcome::RolledBack => "rolledBack",
-            CommitOutcome::Interrupted => "interrupted",
-            CommitOutcome::Pending => unreachable!("an ended transaction cannot be pending"),
-        };
-        finish_history(app, &state.storage, &session.history_id, status);
-        release_client(session.client, &result);
-        invalidate_pool_reflection(state, connection_id).await;
-        Some(TxCompletion {
-            id: session.history_id,
-            outcome,
-        })
+        Some(complete_transaction(&mut tx, history, outcome))
     } else {
-        None
+        rollback_failed_transaction(&state.storage, &mut tx, history).await
     };
+    if completion.is_some() {
+        invalidate_pool_reflection(state, connection_id).await;
+    }
     let mut status = transaction_status(tx.as_ref());
     status.completion = completion.clone();
     drop(tx);
@@ -1711,17 +1693,102 @@ fn release_client<T>(client: PooledPgClient, result: &Result<T, CoreError>) {
     }
 }
 
-fn discard_transaction(app: &AppHandle, state: &State<'_, AppState>, tx: &mut Option<TxSession>) {
-    if let Some(session) = tx.take() {
-        finish_history(app, &state.storage, &session.history_id, "interrupted");
+fn complete_transaction(
+    tx: &mut Option<TxSession>,
+    history: &StatementHistory<'_>,
+    outcome: CommitOutcome,
+) -> TxCompletion {
+    let session = tx.take().expect("transaction was held during completion");
+    history.finish_transaction(match outcome {
+        CommitOutcome::Committed => "finished",
+        CommitOutcome::RolledBack => "rolledBack",
+        CommitOutcome::Interrupted => "interrupted",
+        CommitOutcome::Pending => unreachable!("an ended transaction cannot be pending"),
+    });
+    if matches!(outcome, CommitOutcome::Interrupted) || session.client.is_closed() {
         drop(PooledPgClient::take(session.client));
-        let mut status = transaction_status(None);
-        status.completion = Some(TxCompletion {
-            id: session.history_id,
-            outcome: CommitOutcome::Interrupted,
-        });
-        let _ = app.emit("tx-changed", status);
     }
+    TxCompletion {
+        id: session.history_id,
+        outcome,
+        auto_rolled_back: false,
+    }
+}
+
+// Keep the routing lock through the probe and cleanup. A failed operation may
+// have recovered with a savepoint, so only PostgreSQL's 25P02 warrants rollback.
+async fn rollback_failed_transaction(
+    storage: &Storage,
+    tx: &mut Option<TxSession>,
+    history: &StatementHistory<'_>,
+) -> Option<TxCompletion> {
+    let session = tx.as_ref()?;
+    if !storage
+        .get_settings()
+        .ok()?
+        .auto_rollback_failed_transactions
+        || !matches!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                transaction_is_aborted(&session.client)
+            )
+            .await,
+            Ok(Ok(true))
+        )
+    {
+        return None;
+    }
+
+    // Cleanup must survive cancellation of the original statement. Preserve
+    // that error for the caller and record the rollback separately in History.
+    history.progress(QueryStage::EndingTransaction);
+    history.started("ROLLBACK");
+    let start = Instant::now();
+    let result = bounded_rollback(&session.client).await;
+    let elapsed = start.elapsed().as_millis();
+    let result = result.map(|()| QueryResult::command(0, elapsed));
+    history.finished("ROLLBACK", result.as_ref(), elapsed);
+    let outcome = if result.is_ok() {
+        CommitOutcome::RolledBack
+    } else {
+        CommitOutcome::Interrupted
+    };
+    let mut completion = complete_transaction(tx, history, outcome);
+    completion.auto_rolled_back = result.is_ok();
+    Some(completion)
+}
+
+async fn update_held_transaction<T>(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    tx: &mut Option<TxSession>,
+    history: &StatementHistory<'_>,
+    result: &Result<T, CoreError>,
+    counts: Result<(), CoreError>,
+) -> CommitOutcome {
+    let session = tx.as_ref().expect("operation ran on a held transaction");
+    let connection_id = session.connection_id.clone();
+    let completion = if must_discard(result) || counts.is_err() || session.client.is_closed() {
+        Some(complete_transaction(
+            tx,
+            history,
+            CommitOutcome::Interrupted,
+        ))
+    } else if result.is_err() {
+        rollback_failed_transaction(&state.storage, tx, history).await
+    } else {
+        None
+    };
+    let outcome = completion
+        .as_ref()
+        .map_or(CommitOutcome::Pending, |c| c.outcome);
+    if completion.is_some() {
+        invalidate_pool_reflection(state, &connection_id).await;
+    }
+    let mut status = transaction_status(tx.as_ref());
+    status.completion = completion;
+    let _ = app.emit("tx-changed", status);
+    outcome
 }
 
 async fn bounded_rollback(client: &PgClient) -> Result<(), CoreError> {
@@ -2067,6 +2134,7 @@ pub fn run() {
             save_connection,
             save_draft,
             set_commit_mode,
+            set_auto_rollback_failed_transactions,
             set_pool_size,
             set_result_limits,
             split_sql,
