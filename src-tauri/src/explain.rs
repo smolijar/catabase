@@ -227,6 +227,8 @@ pub(super) async fn explain_query(
                 }
                 Err(error) => Err(error),
             };
+            // The first EXPLAIN ANALYZE pass can succeed before the second fails.
+            session.has_completed_statement |= history.successful_statements() > 0;
             let counts = if may_write && result.is_ok() && !session.client.is_closed() {
                 session
                     .activity

@@ -82,6 +82,7 @@ struct RecordingState {
     transaction_id: Option<String>,
     pending: Option<PendingStatement>,
     recorded: usize,
+    successful: usize,
     saved_ids: Vec<i64>,
     last_skipped_snapshot: Option<SkippedHistorySnapshot>,
     batch: Option<Vec<BatchStatement>>,
@@ -143,6 +144,12 @@ impl<'a> StatementHistory<'a> {
 
     pub fn save_time_ms(&self) -> f64 {
         self.state.lock().unwrap().save_time.as_secs_f64() * 1000.0
+    }
+
+    /// Includes completed statements in a failed batch, even when result
+    /// collection is disabled or saving the history entry failed.
+    pub fn successful_statements(&self) -> usize {
+        self.state.lock().unwrap().successful
     }
 
     pub fn take_saved_ids(&self) -> Vec<i64> {
@@ -241,6 +248,7 @@ impl<'a> StatementHistory<'a> {
             )
         });
         state.recorded += 1;
+        state.successful += usize::from(result.is_ok());
         state.last_skipped_snapshot = recorded.and_then(|(_, skipped)| skipped);
         if let Some((id, _)) = recorded {
             state.saved_ids.push(id);
@@ -425,6 +433,7 @@ mod tests {
         let history = StatementHistory::new(&storage, "docker", &notify).collect_batch_results();
         let ranges = crate::split_statements("SELECT 1; SELECT missing;");
         history.finished("BEGIN", Ok(&QueryResult::command(0, 0)), 0);
+        let before = history.successful_statements();
         let mut result = QueryResult::command(1, 2);
         result.rows = vec![serde_json::json!({ "value": "1" })];
         history.started(&ranges[0].text);
@@ -440,6 +449,7 @@ mod tests {
 
         let ids = history.take_saved_ids();
         let batch = history.take_batch_results();
+        assert_eq!(history.successful_statements() - before, 1);
         assert_eq!(ids.len(), 3);
         assert_eq!(batch.len(), 2);
         assert_eq!(batch[0].statement, ranges[0]);
@@ -505,6 +515,7 @@ mod tests {
         let error = CoreError::ConnectionDiscarded("cancel timed out".into());
         history.interrupted(&error);
         history.rejected("SELECT 1; SELECT pg_sleep(10); SELECT 3", &error);
+        assert_eq!(history.successful_statements(), 1);
         let entries = storage.history_page(None, 0, 50).unwrap().entries;
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].query, "SELECT pg_sleep(10);");

@@ -127,34 +127,123 @@ async fn execute_held(
 
 #[tokio::test]
 #[ignore = "requires a local PostgreSQL fixture in docs/development.md"]
-async fn failed_transactions_require_manual_rollback_by_default() -> Result<(), Box<dyn Error>> {
+async fn first_statement_failure_always_rolls_back_after_implicit_or_explicit_begin()
+-> Result<(), Box<dyn Error>> {
     let (active, pool) = fixture_pool().await?;
     let storage = Storage::in_memory()?;
     let notify = |saved: Result<(), CoreError>| saved.unwrap();
-    let history = StatementHistory::new(&storage, &active.id, &notify);
     let reflection = ReflectionCache::default();
     let cancellation = QueryCancellation::default();
-    let run = query_run(&history, &active, &pool, &reflection, "BEGIN");
-    let (session, _) =
-        begin_transaction_session(&storage, &run, "BEGIN", false, &cancellation).await?;
-    execute_held(&session, &history, &cancellation, "SELECT 1 / 0")
-        .await
-        .unwrap_err();
-    let mut tx = Some(session);
-    assert!(
-        rollback_failed_transaction(&storage, &mut tx, &history)
+    for (mode, sql) in [
+        (
+            CommitMode::Smart,
+            "UPDATE catabase_auto_transaction_probe SET value = 1 / 0",
+        ),
+        (CommitMode::Manual, "SELECT 1 / 0; SELECT 2"),
+        (CommitMode::Auto, "SELECT 1 / 0"),
+    ] {
+        storage.set_commit_mode(mode)?;
+        let history = StatementHistory::new(&storage, &active.id, &notify);
+        let run = query_run(&history, &active, &pool, &reflection, sql);
+        let mut tx = None;
+        if mode == CommitMode::Auto {
+            let begin = StatementHistory::new(&storage, &active.id, &notify);
+            let begin_run = query_run(&begin, &active, &pool, &reflection, "BEGIN");
+            let (session, _) =
+                begin_transaction_session(&storage, &begin_run, "BEGIN", false, &cancellation)
+                    .await?;
+            history.set_transaction(Some(session.history_id.clone()));
+            tx = Some(session);
+        } else {
+            assert!(
+                maybe_begin_transaction(
+                    &storage,
+                    &mut tx,
+                    &run,
+                    &cancellation,
+                    requires_transaction(sql)
+                )
+                .await?
+            );
+        }
+        let session = tx.as_mut().unwrap();
+        let id = session.history_id.clone();
+        let error = session
+            .execute_query(&run, &cancellation)
             .await
-            .is_none()
-    );
-    let session = tx.unwrap();
-    assert!(transaction_is_aborted(&session.client).await?);
-    assert_eq!(
-        storage
-            .history_transaction_page(&session.history_id, 0, 50)?
-            .total,
-        2
-    );
-    execute_transaction_end(&session, "ROLLBACK", &history, &cancellation).await?;
+            .unwrap_err();
+        let completion = rollback_failed_transaction(&storage, &mut tx, &history)
+            .await
+            .unwrap();
+        assert!(tx.is_none());
+        assert!(completion.auto_rolled_back);
+        assert_eq!(completion.id, id);
+        assert_eq!(error.pg_info().unwrap().code.as_deref(), Some("22012"));
+        let entries = storage.history_transaction_page(&id, 0, 50)?.entries;
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].query, "BEGIN");
+        assert!(entries[1].is_error);
+        assert_eq!(entries[2].query, "ROLLBACK");
+        assert_eq!(
+            entries[2].transaction.as_ref().unwrap().status,
+            "rolledBack"
+        );
+        let client = checkout_pool_client(&pool).await?;
+        client.simple_query("SELECT 1").await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a local PostgreSQL fixture in docs/development.md"]
+async fn later_failures_respect_opt_out_across_runs_and_within_a_batch()
+-> Result<(), Box<dyn Error>> {
+    let (active, pool) = fixture_pool().await?;
+    let storage = Storage::in_memory()?;
+    let notify = |saved: Result<(), CoreError>| saved.unwrap();
+    let reflection = ReflectionCache::default();
+    let cancellation = QueryCancellation::default();
+    for batch in [false, true] {
+        let history = StatementHistory::new(&storage, &active.id, &notify);
+        let run = query_run(&history, &active, &pool, &reflection, "SELECT 1");
+        let (mut session, _) =
+            begin_transaction_session(&storage, &run, "BEGIN", false, &cancellation).await?;
+        let sql = if batch {
+            "UPDATE catabase_auto_transaction_probe SET value = 99; SAVEPOINT keep_work; SELECT 1 / 0"
+        } else {
+            session.execute_query(&run, &cancellation).await?;
+            "SELECT 1 / 0"
+        };
+        // A new Run has a fresh observer and may not collect individual results.
+        let next = StatementHistory::new(&storage, &active.id, &notify);
+        next.set_transaction(Some(session.history_id.clone()));
+        let run = query_run(&next, &active, &pool, &reflection, sql);
+        session
+            .execute_query(&run, &cancellation)
+            .await
+            .unwrap_err();
+        let mut tx = Some(session);
+        assert!(
+            rollback_failed_transaction(&storage, &mut tx, &next)
+                .await
+                .is_none()
+        );
+        let session = tx.unwrap();
+        assert!(transaction_is_aborted(&session.client).await?);
+        if batch {
+            session
+                .client
+                .batch_execute("ROLLBACK TO SAVEPOINT keep_work")
+                .await?;
+            let value: i32 = session
+                .client
+                .query_one("SELECT value FROM catabase_auto_transaction_probe", &[])
+                .await?
+                .get(0);
+            assert_eq!(value, 99);
+        }
+        execute_transaction_end(&session, "ROLLBACK", &next, &cancellation).await?;
+    }
     Ok(())
 }
 
@@ -174,17 +263,19 @@ async fn automatic_rollback_undoes_prior_writes_and_preserves_the_original_error
         let history = StatementHistory::new(&storage, &active.id, &notify).collect_batch_results();
         let cancellation = QueryCancellation::default();
         let run = query_run(&history, &active, &pool, &reflection, sql);
-        let (session, _) =
+        let (mut session, _) =
             begin_transaction_session(&storage, &run, "BEGIN", automatic, &cancellation).await?;
         let id = session.history_id.clone();
-        execute_held(
-            &session,
+        let write = query_run(
             &history,
-            &cancellation,
+            &active,
+            &pool,
+            &reflection,
             "UPDATE catabase_auto_transaction_probe SET value = 99",
-        )
-        .await?;
-        let error = execute_held(&session, &history, &cancellation, sql)
+        );
+        session.execute_query(&write, &cancellation).await?;
+        let error = session
+            .execute_query(&run, &cancellation)
             .await
             .unwrap_err();
         let mut tx = Some(session);

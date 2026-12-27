@@ -2156,7 +2156,7 @@
     }
     if (next.completion) {
       if (next.completion.autoRolledBack) {
-        flash('Transaction rolled back automatically. All pending changes in this transaction were discarded.', true);
+        flash('Transaction rolled back automatically. No changes were committed.', true);
       }
       const liveIds = new Set(tabs.flatMap(tab => tab.results).map(item => item.data?.commitFeedback?.transactionId));
       txCompletions = new Map([...txCompletions].filter(([id]) => liveIds.has(id))).set(next.completion.id, next.completion);
@@ -3073,7 +3073,7 @@
             <Switch label="Automatically roll back failed transactions" checked={settings.autoRollbackFailedTransactions}
               disabled={!workspaceLoaded || running || queryPreparing || Boolean(connectionMutation) || closingWorkspace}
               onChange={setAutoRollbackFailedTransactions} />
-            <p>If PostgreSQL aborts a transaction, discard all its uncommitted changes so you can run the next query.</p>
+            <p>Catabase always rolls back if the first statement aborts the transaction. Turn this on to also roll back after later failures, discarding all uncommitted changes.</p>
           </section>
           <ResultLimitSettings limits={settings.resultLimits} disabled={!workspaceLoaded || running || queryPreparing || Boolean(connectionMutation) || closingWorkspace} onSave={saveResultLimits} />
           <section class="settings-card">

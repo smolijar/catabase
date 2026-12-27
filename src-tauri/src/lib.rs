@@ -68,6 +68,7 @@ struct TxSession {
     started_at: String,
     reflection: Arc<ReflectionCache>,
     automatic: bool,
+    has_completed_statement: bool,
     activity: TransactionActivityTracker,
 }
 
@@ -797,6 +798,9 @@ async fn apply_row_updates(
             if let Err(error) = &result {
                 history.interrupted(error);
             }
+            // A failed reviewed edit can have successful internal SAVEPOINT
+            // commands. Only applied edits count as work in the transaction.
+            session.has_completed_statement |= result.is_ok();
             let outcome =
                 update_held_transaction(&app, &state, &mut tx, &history, &result, counts).await;
             result
@@ -1234,6 +1238,7 @@ async fn begin_transaction_session(
                 started_at: chrono::Utc::now().to_rfc3339(),
                 reflection,
                 automatic,
+                has_completed_statement: false,
                 activity: TransactionActivityTracker::default(),
             },
             result,
@@ -1373,20 +1378,7 @@ async fn run_query_with_state(
                     Ok(())
                 };
                 let result = match before {
-                    Ok(()) => {
-                        execute_with_cancel(
-                            state,
-                            run.history,
-                            &session.client,
-                            &session.reflection,
-                            session.ssl,
-                            run.sql,
-                            run.query_token,
-                            run.offset,
-                            run.page_size,
-                        )
-                        .await
-                    }
+                    Ok(()) => session.execute_query(&run, &cancellation).await,
                     Err(error) => Err(error),
                 };
                 let counts = if may_write && result.is_ok() && !session.client.is_closed() {
@@ -1421,18 +1413,8 @@ async fn run_query_with_state(
                 None
             };
             run.history.set_transaction(batch_id.clone());
-            let result = execute_with_cancel(
-                state,
-                run.history,
-                &client,
-                run.reflection,
-                run.ssl,
-                run.sql,
-                run.query_token,
-                run.offset,
-                run.page_size,
-            )
-            .await;
+            let result =
+                execute_with_cancel(&run, &client, run.reflection, run.ssl, &cancellation).await;
             if let Some(id) = batch_id {
                 finish_history(
                     app,
@@ -1536,36 +1518,46 @@ async fn execute_read_only_replay(
     result
 }
 
-#[allow(clippy::too_many_arguments)] // The cache must travel with the checked-out client.
+impl TxSession {
+    async fn execute_query(
+        &mut self,
+        run: &QueryRun<'_>,
+        cancellation: &QueryCancellation,
+    ) -> Result<QueryResult, CoreError> {
+        // An automatic BEGIN can share the observer with this query. Only
+        // count user statements, including earlier successes in a failed batch.
+        let completed_before = run.history.successful_statements();
+        let result =
+            execute_with_cancel(run, &self.client, &self.reflection, self.ssl, cancellation).await;
+        self.has_completed_statement |= run.history.successful_statements() > completed_before;
+        result
+    }
+}
+
 async fn execute_with_cancel(
-    state: &State<'_, AppState>,
-    history: &StatementHistory<'_>,
+    run: &QueryRun<'_>,
     client: &PgClient,
     reflection: &ReflectionCache,
     ssl: bool,
-    sql: &str,
-    query_token: &str,
-    offset: usize,
-    page_size: Option<usize>,
+    cancelled: &QueryCancellation,
 ) -> Result<QueryResult, CoreError> {
-    let cancelled = register_cancel(state, query_token).await;
     let result = cancelled
         .run(
             client,
             ssl,
             execute_on_client_observed(
                 client,
-                sql,
-                offset,
-                page_size,
+                run.sql,
+                run.offset,
+                run.page_size,
                 Some(cancelled.flag()),
                 reflection,
-                Some(history),
+                Some(run.history),
             ),
         )
         .await;
     if let Err(error) = &result {
-        history.interrupted(error);
+        run.history.interrupted(error);
     }
     // The outer command owns the token for its entire lifetime (including an
     // automatic BEGIN). Removing it here would lose cancellation between phases.
@@ -1723,19 +1715,23 @@ async fn rollback_failed_transaction(
     history: &StatementHistory<'_>,
 ) -> Option<TxCompletion> {
     let session = tx.as_ref()?;
-    if !storage
-        .get_settings()
-        .ok()?
-        .auto_rollback_failed_transactions
-        || !matches!(
-            tokio::time::timeout(
-                Duration::from_secs(2),
-                transaction_is_aborted(&session.client)
-            )
-            .await,
-            Ok(Ok(true))
-        )
+    // The preference protects earlier statements. BEGIN itself doesn't count.
+    if session.has_completed_statement
+        && !storage
+            .get_settings()
+            .ok()?
+            .auto_rollback_failed_transactions
     {
+        return None;
+    }
+    if !matches!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            transaction_is_aborted(&session.client)
+        )
+        .await,
+        Ok(Ok(true))
+    ) {
         return None;
     }
 
