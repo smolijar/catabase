@@ -2,6 +2,9 @@ import type { QueryResult } from './types';
 
 export const exportFormats = ['tsv', 'csv', 'json'] as const;
 export type ExportFormat = typeof exportFormats[number];
+export const copyFormats = ['tsv', 'json'] as const satisfies readonly ExportFormat[];
+export type CopyFormat = typeof copyFormats[number];
+export type CopyScope = ReturnType<typeof copyScope>;
 export type ExportScope = 'selection' | 'loaded' | 'query';
 export interface ExportOptions {
   format: ExportFormat;
@@ -20,8 +23,33 @@ export const DEFAULT_EXPORT_LIMIT = 100_000;
 export const MAX_EXPORT_BATCH = 10_000; // Matches the PostgreSQL page size clamp.
 export const MAX_EXPORT_LIMIT = 0xffff_ffff; // The IPC offset is an unsigned 32-bit integer.
 
-export function isExportFormat(value: string | null): value is ExportFormat {
-  return exportFormats.some(format => format === value);
+export function isCopyFormat(value: string | null): value is CopyFormat {
+  return copyFormats.some(format => format === value);
+}
+
+export function copyScope(result: QueryResult | null, selectedCells: number, selectedRows: number) {
+  const rows = result?.rows.length ?? 0;
+  const partial = Boolean(result?.hasMore);
+  if (selectedCells) {
+    return {
+      label: `${selectedCells.toLocaleString()} selected ${selectedCells === 1 ? 'cell' : 'cells'}`,
+      hint: `${selectedRows.toLocaleString()} ${selectedRows === 1 ? 'row' : 'rows'}`,
+      showQuery: true,
+      moreAvailable: false
+    };
+  }
+  const unit = rows === 1 ? 'row' : 'rows';
+  return {
+    label: partial ? `${rows.toLocaleString()} loaded ${unit}` : rows === 1 ? '1 row' : `All ${rows.toLocaleString()} rows`,
+    hint: partial ? 'more available' : '',
+    showQuery: partial,
+    moreAvailable: partial
+  };
+}
+
+export function defaultExportScope(target: ExportOptions['target'], hasMore: boolean, selectionRows: number): ExportScope {
+  if (target === 'clipboard') return hasMore ? 'query' : 'loaded';
+  return selectionRows ? 'selection' : 'loaded';
 }
 
 export function validExportPagination(batchSize: number, rowLimit: number) {

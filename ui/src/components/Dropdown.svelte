@@ -4,9 +4,18 @@
 
 <script lang="ts">
   import { onMount, tick } from 'svelte';
+  import type { ComponentProps, Snippet } from 'svelte';
   import Icon from './Icon.svelte';
 
-  type DropdownOption = { value: string; label: string; description?: string; disabled?: boolean; danger?: boolean };
+  type DropdownOption = {
+    value: string;
+    label: string;
+    description?: string;
+    disabled?: boolean;
+    danger?: boolean;
+    dividerBefore?: boolean;
+    icon?: ComponentProps<typeof Icon>['name'];
+  };
 
   export let value: string;
   export let options: readonly DropdownOption[];
@@ -18,6 +27,7 @@
   export let triggerIcon: 'ellipsis' | 'copy' | 'chevron-down' = 'ellipsis';
   export let hideTrigger = false;
   export let triggerLabel = '';
+  export let header: Snippet | undefined = undefined;
   export let onSelect: (value: string) => void = () => {};
 
   let root: HTMLDivElement;
@@ -307,7 +317,9 @@
 
   {#if open}
     <div bind:this={menu} id={menuId} class="dropdown-menu" role={menuMode ? 'menu' : 'listbox'} aria-label={ariaLabel} tabindex="-1" style="visibility:hidden" on:keydown={handleMenuKeydown}>
+      {@render header?.()}
       {#each options as option, index (option.value)}
+        {#if option.dividerBefore}<div class="dropdown-divider" role="separator"></div>{/if}
         <button
           type="button"
           class="dropdown-option"
@@ -326,6 +338,7 @@
             {option.label}
             {#if option.description}<small>{option.description}</small>{/if}
           </span>
+          {#if option.icon}<span class="option-icon"><Icon name={option.icon} size={14} /></span>{/if}
           {#if !menuMode && option.value === value}<Icon name="check" size={14} />{/if}
         </button>
       {/each}
@@ -344,6 +357,10 @@
     flex-shrink: 0;
     gap: 1rem;
   }
+
+  .dropdown-divider { height: 1px; margin: 3px 0; background: var(--line); }
+  .option-icon { display: flex; color: var(--ink-muted); }
+  .active .option-icon { color: var(--accent); }
 
   .dropdown-option span {
     min-width: 0;

@@ -56,6 +56,24 @@ before(async () => {
 
 after(async () => { await server?.close(); });
 
+test('copy query results preselects the clipboard and requires confirmation before paging', async () => {
+  const { default: Dialog } = await server.ssrLoadModule('/src/components/ResultExportDialog.svelte');
+  const { render } = await server.ssrLoadModule('svelte/server');
+  const renderExport = (queryBlockedReason = '') => render(Dialog, { props: {
+    defaultFormat: 'tsv', defaultTarget: 'clipboard', selectionRows: 4, loadedRows: 200, hasMore: true,
+    connectionName: 'Fixture', queryBlockedReason, progress: null, busy: false,
+    onStart: () => { throw new Error('Opening the dialog must not execute a query'); }
+  } }).body;
+  const html = renderExport();
+  assert.match(html, /Destination: Clipboard/);
+  assert.match(html, /Rows: Query results \(paged\)/);
+  assert.match(html, /Runs the executed SQL again on Fixture/);
+  assert.match(html, /Export to clipboard/);
+  const blocked = renderExport('Commit or roll back first.');
+  assert.match(blocked, /Commit or roll back first/);
+  assert.match(blocked, /<button type="submit"[^>]+disabled/);
+});
+
 test('compact headers keep type/source/key information in accessible tooltips, with PK and FK icons', () => {
   const html = renderGrid();
   const header = html.slice(html.indexOf('<thead'), html.indexOf('</thead>'));

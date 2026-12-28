@@ -12,6 +12,8 @@
   import ResultRowCount from './ResultRowCount.svelte';
   import type { ResultCountAction } from './ResultRowCount.svelte';
   import { copyText, readClipboardText } from '../lib/clipboard';
+  import { copyScope } from '../lib/export';
+  import type { CopyScope } from '../lib/export';
   import { cellDisplayType, cellKind, cellText, columnHeaderInfo, parseCellDraft, positionAfterReorder, prettyCell, resultColumnType, sameCellValue, selectedResult, selectionBounds, selectionText, sortedRows, visibleRowWindow } from '../lib/resultsGrid';
   import type { CellPosition, GridSort, IndexedRow } from '../lib/resultsGrid';
   import { foreignKeyDraft, foreignKeyTargets } from '../lib/foreignKeyEditing';
@@ -40,7 +42,7 @@
   export let onCancelLookup: (token: string) => void = () => {};
   export let onMessage: (message: string) => void = () => {};
   export let status: Snippet | undefined = undefined;
-  export let actions: Snippet | undefined = undefined;
+  export let actions: Snippet<[CopyScope]> | undefined = undefined;
   export let notices: Snippet | undefined = undefined;
   export let details: Snippet | undefined = undefined;
   export let children: Snippet | undefined = undefined;
@@ -107,8 +109,11 @@
   $: rowWindow = visibleRowWindow(rows.length, scrollTop, viewportHeight, ROW_HEIGHT, HEADER_HEIGHT);
   $: visibleRows = rows.slice(rowWindow.first, rowWindow.last);
   $: reconcileSelection(rows);
-  $: bounds = anchor && focus ? selectionBounds(anchor, focus) : null;
-  $: selectedCount = bounds ? (bounds.lastRow - bounds.firstRow + 1) * (bounds.lastColumn - bounds.firstColumn + 1) : 0;
+  $: selectionStart = recordMode ? focus : anchor;
+  $: bounds = selectionStart && focus ? selectionBounds(selectionStart, focus) : null;
+  $: selectedRows = bounds ? bounds.lastRow - bounds.firstRow + 1 : 0;
+  $: selectedCount = bounds ? selectedRows * (bounds.lastColumn - bounds.firstColumn + 1) : 0;
+  $: scope = copyScope(result, selectedCount, selectedRows);
   $: record = recordMode && focus ? rows[focus.row] : null;
   $: selectedColumn = inspectorCell ? columns[inspectorCell.column] : undefined;
   $: selectedValue = inspectorCell && selectedColumn ? result?.rows[inspectorCell.originalIndex]?.[selectedColumn.name] : undefined;
@@ -445,7 +450,6 @@
 
   export function captureExport() {
     if (!result?.rows.length) return null;
-    const selectionStart = recordMode ? focus : anchor;
     return {
       loaded: sort ? { ...result, rows: rows.map(entry => entry.row) } : result,
       selection: selectionStart && focus ? selectedResult(result, rows, selectionStart, focus) : null
@@ -717,7 +721,7 @@
       {/if}
       {@render status?.()}
     </div>
-    {@render actions?.()}
+    {@render actions?.(scope)}
   </div>
   {@render notices?.()}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex (Focus the Details panel so its contents can be scrolled by keyboard.) -->

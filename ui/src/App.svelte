@@ -6,7 +6,7 @@
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { onMount, tick } from 'svelte';
   import Dropdown from './components/Dropdown.svelte';
-  import ActionMenu from './components/ActionMenu.svelte';
+  import ResultCopyMenu from './components/ResultCopyMenu.svelte';
   import ConnectionCard from './components/ConnectionCard.svelte';
   import ConnectionEditor from './components/ConnectionEditor.svelte';
   import ConnectionPill from './components/ConnectionPill.svelte';
@@ -53,8 +53,8 @@
   import { CONNECTION_SCOPE_KEY, GLOBAL_CONNECTION_KEY, connectionTargets, newTabConnection, restoreConnectionScope, switchTabConnection } from './lib/connectionScope';
   import type { ConnectionScope } from './lib/connectionScope';
   import type { ConnectionAppearance, ThemePreference } from './lib/appearance';
-  import { createExportEncoder, exportFormats, exportQueryPages, isExportFormat, serializeRows } from './lib/export';
-  import type { ExportFormat, ExportOptions, ResultExportProgress } from './lib/export';
+  import { createExportEncoder, exportQueryPages, isCopyFormat, serializeRows } from './lib/export';
+  import type { CopyFormat, CopyScope, ExportOptions, ResultExportProgress } from './lib/export';
   import { api, errorMessage } from './lib/ipc';
   import { recordQueryActivity, startActivity } from './lib/activity';
   import type { ActivityCompletion } from './lib/activity';
@@ -117,7 +117,6 @@
   const primaryRunModifier = /Mac/i.test(navigator.platform) ? 'metaKey' : 'ctrlKey';
   const commandKey = primaryRunModifier === 'metaKey' ? '⌘' : 'Ctrl+';
   const [runKey, appendRunKey] = primaryRunModifier === 'metaKey' ? ['⌘↵', '⌘⇧↵'] : ['Ctrl+↵', 'Ctrl+Shift+↵'];
-  const exportItems = [...exportFormats.map(format => ({ id: format, label: `Copy as ${format.toUpperCase()}` })), { id: 'export', label: 'Export…' }];
 
   type SidebarTab = 'connections' | 'schema' | 'history' | 'activity' | 'tabs' | 'settings';
   type EditorHandle = {
@@ -143,6 +142,7 @@
     progress?: { steps: readonly QueryProgressStep[]; finish: ReturnType<typeof startActivity> };
   };
   type ExportSource = NonNullable<ReturnType<ResultsGrid['captureExport']>> & {
+    defaultTarget: ExportOptions['target'];
     tabId: string;
     resultId: string;
     session: ResultSession | null;
@@ -195,7 +195,7 @@
   let operation: Operation | null = null;
   let resultsPane: HTMLElement;
   let resultsGrid: ResultsGrid | undefined;
-  let copyFormat: ExportFormat = 'tsv';
+  let copyFormat: CopyFormat = 'tsv';
   let countReview: { tabId: string; resultId: string; connection: ConnectionRecord; sql: string; historyEntryId?: number } | null = null;
   let exportSource: ExportSource | null = null;
   let exportProgress: ResultExportProgress | null = null;
@@ -226,7 +226,8 @@
   let statusFlash = 'Ready';
   let statusTiming: QueryTimingDetails | null = null;
   let timingDetails: QueryTimingDetails | null = null;
-  let toast: { message: string; tone: 'success' | 'error' | 'warning'; snapshotIds: number[] } | null = null;
+  type ToastOptions = { snapshotIds?: number[]; partialResultId?: string };
+  let toast: { message: string; tone: 'success' | 'error' | 'warning'; snapshotIds: number[]; partialResultId?: string } | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let mounted = false;
   let diagnosticReport: DiagnosticReport | null = null;
@@ -484,7 +485,7 @@
     try { vimModeEnabled = localStorage.getItem(VIM_MODE_STORAGE_KEY) === 'true'; } catch { /* Keep the default for this session. */ }
     try {
       const savedFormat = localStorage.getItem(COPY_FORMAT_KEY);
-      if (isExportFormat(savedFormat)) copyFormat = savedFormat;
+      if (isCopyFormat(savedFormat)) copyFormat = savedFormat;
     } catch { /* Keep the default for this session. */ }
     try { automaticUpdates = localStorage.getItem(AUTO_UPDATE_CHECK_KEY) !== 'false'; } catch { /* Keep the default for this session. */ }
     try {
@@ -2477,18 +2478,21 @@
     await refreshHistory();
   }
 
-  async function copyResult(format: ExportFormat) {
+  async function copyResult(format: CopyFormat, scope: CopyScope) {
     const data = resultsGrid?.captureExport();
     const source = data?.selection ?? data?.loaded;
     if (!source) return;
+    const partialResultId = scope.moreAvailable ? selectedResult?.id : undefined;
     copyFormat = format;
     try { localStorage.setItem(COPY_FORMAT_KEY, format); } catch { /* The current session keeps the chosen format. */ }
     try {
       await copyText(() => serializeRows(source, format), `Copy results as ${format.toUpperCase()}`,
         `${source.rows.length} ${source.rows.length === 1 ? 'row' : 'rows'}`);
-      flash(`${format.toUpperCase()} copied to clipboard.`);
+      const message = `${scope.label} copied as ${format.toUpperCase()}.`;
+      setStatus(message);
+      showToast(message, 'success', { partialResultId });
     } catch (error) {
-      flash(`Copy failed: ${errorMessage(error)}`);
+      flash(`Copy failed: ${errorMessage(error)}`, true);
     }
   }
 
@@ -2501,12 +2505,12 @@
     return '';
   }
 
-  function handleExport(action: string) {
-    if (isExportFormat(action)) { void copyResult(action); return; }
+  function openResultExport(defaultTarget: ExportOptions['target']) {
     const captured = resultsGrid?.captureExport();
-    if (!captured || !selectedResult || exportWork || closingWorkspace) return;
+    if (!captured || !selectedResult || exportSource || exportWork || closingWorkspace) return;
+    if (toast?.partialResultId) dismissToast();
     exportProgress = null;
-    exportSource = { ...captured, tabId: activeTab, resultId: selectedResult.id, session: resultSession, queryBlockedReason: exportPagingReason(captured.loaded) };
+    exportSource = { ...captured, defaultTarget, tabId: activeTab, resultId: selectedResult.id, session: resultSession, queryBlockedReason: exportPagingReason(captured.loaded) };
   }
 
   function startResultExport(options: ExportOptions) {
@@ -2741,10 +2745,10 @@
     showToast(message, isError ? 'error' : 'success');
   }
 
-  function showToast(message: string, tone: NonNullable<typeof toast>['tone'], snapshotIds: number[] = []) {
+  function showToast(message: string, tone: NonNullable<typeof toast>['tone'], options: ToastOptions = {}) {
     dismissToast();
-    toast = { message, tone, snapshotIds };
-    toastTimer = setTimeout(dismissToast, snapshotIds.length ? 8000 : 3600);
+    toast = { message, tone, snapshotIds: [], ...options };
+    toastTimer = setTimeout(dismissToast, toast.snapshotIds.length || toast.partialResultId ? 8000 : 3600);
   }
 
   function dismissToast() {
@@ -2759,7 +2763,7 @@
     const size = skipped.every(snapshot => snapshot.limitKib === first.limitKib) ? `${first.limitKib.toLocaleString()} KiB ` : '';
     const subject = skipped.length === 1 ? 'This result exceeds' : `${skipped.length} results exceed`;
     showToast(`${subject} the ${size}History snapshot limit. SQL and execution details were saved.`,
-      'warning', skipped.map(snapshot => snapshot.entryId));
+      'warning', { snapshotIds: skipped.map(snapshot => snapshot.entryId) });
   }
 
   function cloneRows(rows: Record<string, unknown>[]): Record<string, unknown>[] {
@@ -3222,13 +3226,10 @@
                 <span class="results-status context-warning" title={`Results from ${resultContext.connectionName}. Run the query to refresh.`}>Different connection</span>
               {/if}
             {/snippet}
-            {#snippet actions()}
+            {#snippet actions(scope)}
               {@const copyDisabled = Boolean(queryError) || !result?.rows.length}
               <div class="results-actions">
-                <div class="result-copy split-button" role="group" aria-label="Copy or export results">
-                  <button type="button" class="split-button-main" aria-label={`Copy as ${copyFormat.toUpperCase()}`} title={`Copy as ${copyFormat.toUpperCase()}`} disabled={copyDisabled} on:click={() => copyResult(copyFormat)}><Icon name="copy" size={11} /> Copy</button>
-                  <ActionMenu ariaLabel="Copy formats and export" disabled={copyDisabled} iconOnly triggerIcon="chevron-down" items={exportItems} onSelect={handleExport} />
-                </div>
+                <ResultCopyMenu {scope} format={copyFormat} disabled={copyDisabled} onCopy={format => copyResult(format, scope)} onExport={openResultExport} />
                 {#if editMode && !queryError}
                   <button disabled={!pendingChanges.length || running || Boolean(connectionMutation)} on:click={() => previewUpdates(true)}>Review {pendingChanges.length} {pendingChanges.length === 1 ? 'edit' : 'edits'}</button>
                   <button disabled={running || Boolean(connectionMutation)} on:click={discardUpdates}>{pendingChanges.length ? 'Discard' : 'Cancel editing'}</button>
@@ -3363,7 +3364,8 @@
 {/if}
 
 {#if exportSource}
-  <ResultExportDialog defaultFormat={copyFormat} selectionRows={exportSource.selection?.rows.length ?? 0}
+  <ResultExportDialog defaultFormat={copyFormat} defaultTarget={exportSource.defaultTarget} hasMore={exportSource.loaded.hasMore}
+    selectionRows={exportSource.selection?.rows.length ?? 0}
     loadedRows={exportSource.loaded.rows.length} queryBlockedReason={exportSource.queryBlockedReason}
     connectionName={exportSource.session?.connectionName} progress={exportProgress} busy={Boolean(exportWork)}
     onStart={startResultExport} onCancel={cancelResultExport} onClose={() => (exportSource = null)} />
@@ -3390,7 +3392,14 @@
   {@const snapshotIds = toast.snapshotIds.filter(id => historySnapshotsToSave.has(id))}
   <div class="toast" class:error-toast={toast.tone === 'error'} class:warning-toast={toast.tone === 'warning'} role="status">
     <span class="toast-icon"><Icon name={toast.tone === 'warning' ? 'database' : toast.tone === 'error' ? 'close' : 'check'} size={15} /></span>
-    <span>{toast.message}</span>
+    {#if toast.partialResultId && toast.partialResultId === selectedResult?.id && result?.hasMore && !queryError}
+      <div class="copy-feedback">
+        <strong>{toast.message}</strong>
+        <div>More rows available. <button on:click={() => openResultExport('clipboard')}>Copy query results…</button></div>
+      </div>
+    {:else}
+      <span>{toast.message}</span>
+    {/if}
     {#if snapshotIds.length === 1}
       {@const id = snapshotIds[0]}
       <button class="toast-action" disabled={savingHistorySnapshots.has(id) || closingWorkspace} on:click={() => saveHistorySnapshot(id)}>{savingHistorySnapshots.has(id) ? 'Saving…' : 'Save anyway'}</button>

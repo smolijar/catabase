@@ -3,11 +3,13 @@
   import Dropdown from './Dropdown.svelte';
   import {
     DEFAULT_EXPORT_BATCH, DEFAULT_EXPORT_LIMIT, MAX_EXPORT_BATCH, MAX_EXPORT_LIMIT,
-    exportFormats, validExportPagination
+    defaultExportScope, exportFormats, validExportPagination
   } from '../lib/export';
   import type { ExportFormat, ExportOptions, ExportScope, ResultExportProgress } from '../lib/export';
 
   export let defaultFormat: ExportFormat;
+  export let defaultTarget: ExportOptions['target'];
+  export let hasMore: boolean;
   export let selectionRows: number;
   export let loadedRows: number;
   export let queryBlockedReason: string;
@@ -24,8 +26,8 @@
     { value: 'clipboard', label: 'Clipboard' }
   ];
   let format = defaultFormat;
-  let target: ExportOptions['target'] = 'file';
-  let scope: ExportScope = selectionRows ? 'selection' : 'loaded';
+  let target = defaultTarget;
+  let scope = defaultExportScope(defaultTarget, hasMore, selectionRows);
   let batchSize = DEFAULT_EXPORT_BATCH;
   let rowLimit = DEFAULT_EXPORT_LIMIT;
 

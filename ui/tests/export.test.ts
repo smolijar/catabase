@@ -1,12 +1,50 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createExportEncoder, exportQueryPages, serializeRows } from '../src/lib/export.ts';
+import { copyFormats, copyScope, createExportEncoder, defaultExportScope, exportFormats, exportQueryPages, isCopyFormat, serializeRows } from '../src/lib/export.ts';
 import type { ColumnMeta, QueryResult } from '../src/lib/types.ts';
 
 function result(types: Record<string, string>, rows: Record<string, unknown>[]): QueryResult {
   const columns: ColumnMeta[] = Object.entries(types).map(([name, typeName]) => ({ name, typeName, typeOid: 0, generated: false, primaryKey: false }));
   return { columns, rows, rowCount: rows.length, durationMs: 0, autoLimited: false, hasMore: false, jsonValuesAsText: true };
 }
+
+test('quick copy ignores saved CSV preferences while export keeps CSV', () => {
+  assert.deepEqual(copyFormats, ['tsv', 'json']);
+  assert.equal(isCopyFormat('csv'), false);
+  assert.equal(isCopyFormat(null), false);
+  for (const format of copyFormats) assert.ok(isCopyFormat(format));
+  assert.ok(exportFormats.includes('csv'));
+});
+
+test('the copy menu and confirmation describe loaded rows, the entire result, or just the selection', () => {
+  const data = result({ id: 'int4' }, Array.from({ length: 200 }, (_, id) => ({ id })));
+  data.hasMore = true;
+  assert.deepEqual(copyScope(data, 0, 0), {
+    label: '200 loaded rows', hint: 'more available', showQuery: true, moreAvailable: true
+  });
+  assert.deepEqual(copyScope(data, 12, 4), {
+    label: '12 selected cells', hint: '4 rows', showQuery: true, moreAvailable: false
+  });
+  data.hasMore = false;
+  assert.deepEqual(copyScope(data, 1, 1), {
+    label: '1 selected cell', hint: '1 row', showQuery: true, moreAvailable: false
+  });
+  assert.deepEqual(copyScope(data, 0, 0), {
+    label: 'All 200 rows', hint: '', showQuery: false, moreAvailable: false
+  });
+  assert.equal(copyScope(result({ id: 'int4' }, [{ id: 1 }]), 0, 0).label, '1 row');
+});
+
+test('copy query results uses all rows regardless of selection and only requests paging for partial results', () => {
+  for (const selectedRows of [0, 4]) {
+    assert.equal(defaultExportScope('clipboard', true, selectedRows), 'query');
+    assert.equal(defaultExportScope('clipboard', false, selectedRows), 'loaded');
+  }
+  for (const partial of [false, true]) {
+    assert.equal(defaultExportScope('file', partial, 4), 'selection');
+    assert.equal(defaultExportScope('file', partial, 0), 'loaded');
+  }
+});
 
 test('JSON columns export nested values with their original exact numeric literals', () => {
   const raw = '{"big":9223372036854775807,"decimal":0.123456789012345678901,"nested":[true,{"x":"a  b"}]}';

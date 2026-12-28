@@ -103,7 +103,11 @@ Column headers show compact type information and primary/foreign-key indicators,
 
 Single-statement results show the actual PostgreSQL enum labels. In a multi-statement batch, PostgreSQL returns values as text and the driver exposes only column names. The grid omits those type badges and the inspector shows **Type unavailable**.
 
-Export offers CSV, TSV and JSON. You can export loaded rows or explicitly re-run a read-only export up to 10,000 rows. Paging and re-run exports are unavailable during an open transaction; commit or roll back first.
+**Copy** copies the selected cells, or all loaded rows when nothing is selected. Its menu shows the current scope and offers TSV and JSON. If more rows are available, the confirmation also links to **Copy query results…**.
+
+**Copy query results…** opens the export dialog with **Clipboard** selected. If more rows are available, review the batch size and row limit before confirming. Catabase then re-runs the original SQL in read-only pages. If the entire result is already loaded, this action copies all rows from memory even when cells are selected. Commit or roll back an open transaction before requesting additional pages.
+
+For CSV, open **Export to file…** or **Copy query results…** and choose **CSV**. In the export dialog you can switch between **File** and **Clipboard** and choose the rows to export.
 
 ### Review updates before applying
 
