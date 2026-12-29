@@ -458,6 +458,7 @@ async fn reviewed_edits_use_savepoints_inside_automatic_transaction_until_commit
     )
     .await?;
     let update = RowUpdate {
+        action: Default::default(),
         schema: original.columns[0].table_schema.clone().unwrap(),
         table: FIXTURE.into(),
         key_columns: vec!["id".into()],
@@ -476,7 +477,7 @@ async fn reviewed_edits_use_savepoints_inside_automatic_transaction_until_commit
     let preview = catabase_core::row_updates::preview_row_updates(
         &updates,
         &original.columns,
-        &original.row_keys[0],
+        Some(&original.row_keys[0]),
         context.clone(),
     )?;
     let reviewed = preview.validate(&context, &updates)?;

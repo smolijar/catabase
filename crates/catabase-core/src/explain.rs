@@ -216,6 +216,8 @@ mod tests {
             column_id: None,
             nullable: None,
             generated: false,
+            identity: false,
+            has_default: false,
             primary_key: false,
         }];
         result.rows = cells

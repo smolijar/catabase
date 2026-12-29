@@ -29,6 +29,8 @@ struct ReflectedColumn {
     type_oid: u32,
     nullable: bool,
     generated: bool,
+    identity: bool,
+    has_default: bool,
     primary_key: bool,
 }
 
@@ -183,6 +185,8 @@ fn reflected_tables(tree: &SchemaTree) -> HashMap<u32, ReflectedTable> {
                                     type_oid: column.type_oid,
                                     nullable: column.nullable,
                                     generated: column.generated,
+                                    identity: column.identity,
+                                    has_default: column.has_default,
                                     primary_key: column.primary_key,
                                 },
                             )
@@ -238,6 +242,8 @@ fn apply_tables(
         column.table_name = Some(table.name.clone());
         column.nullable = Some(source.nullable);
         column.generated = source.generated;
+        column.identity = source.identity;
+        column.has_default = source.has_default;
         column.primary_key = source.primary_key;
     }
     columns
@@ -262,7 +268,7 @@ async fn load_tables(
             "SELECT c.oid, n.nspname, c.relname, a.attnum, a.attname, a.atttypid,
                 NOT a.attnotnull, a.attgenerated <> '',
                 EXISTS (SELECT 1 FROM pg_catalog.pg_constraint pk WHERE pk.conrelid = c.oid
-                        AND pk.contype = 'p' AND a.attnum = ANY(pk.conkey))
+                        AND pk.contype = 'p' AND a.attnum = ANY(pk.conkey)), a.attidentity <> '', a.atthasdef
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
          JOIN pg_attribute a ON a.attrelid = c.oid
          WHERE c.oid = ANY($1::oid[]) AND a.attnum > 0 AND NOT a.attisdropped",
@@ -285,6 +291,8 @@ async fn load_tables(
                 type_oid: row.get(5),
                 nullable: row.get(6),
                 generated: row.get(7),
+                identity: row.get(9),
+                has_default: row.get(10),
                 primary_key: row.get(8),
             },
         );
@@ -333,6 +341,8 @@ mod tests {
             column_id: id,
             nullable: None,
             generated: false,
+            identity: false,
+            has_default: false,
             primary_key: false,
         }
     }

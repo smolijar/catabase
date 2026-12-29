@@ -7,7 +7,7 @@
   export let iconOnly = false;
   export let triggerIcon: 'ellipsis' | 'copy' | 'chevron-down' = 'ellipsis';
   export let contextOnly = false;
-  export let items: Array<{ id: string; label: string; disabled?: boolean; danger?: boolean }>;
+  export let items: Array<{ id: string; label: string; disabled?: boolean; danger?: boolean; dividerBefore?: boolean }>;
   export let onSelect: (id: string) => void = () => {};
   let dropdown: Dropdown;
 

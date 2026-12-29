@@ -111,6 +111,26 @@ test('batch metadata never labels a column as text even for an older saved resul
   assert.match(html, /Row 1, status \(Type unavailable\): verified/);
 });
 
+test('row controls and staged markers distinguish new, required and deleted values in the grid', async () => {
+  const { default: Grid } = await server.ssrLoadModule('/src/components/ResultsGrid.svelte');
+  const { render } = await server.ssrLoadModule('svelte/server');
+  const result = {
+    columns: [{ name: 'id', sourceName: 'id', typeOid: 23, typeName: 'int4', identity: true, primaryKey: true },
+      { name: 'name', sourceName: 'name', typeOid: 25, typeName: 'text', nullable: false }],
+    rows: [{ id: 1, name: 'Original' }, { id: null, name: null }], rowCount: 1, hasMore: false
+  };
+  const props = { result, insertColumns: ['name'], canModifyRow: true,
+    rowDrafts: [{ kind: 'delete', rowIndex: 0 }, { kind: 'insert', rowIndex: 1, edits: {} }],
+    changedCells: [{ rowIndex: 1, column: 'id', useDefault: true }, { rowIndex: 1, column: 'name', useDefault: true, required: true }] };
+  const editable = render(Grid, { props }).body;
+  assert.match(editable, /aria-label="Row actions"/);
+  assert.match(editable, /title="Pending deletion"/);
+  assert.match(editable, /title="New row"/);
+  assert.match(editable, /Row 2, id .*Generated/);
+  assert.match(editable, /Row 2, name .*Required/);
+  assert.doesNotMatch(render(Grid, { props: { ...props, readOnly: true } }).body, /aria-label="Row actions"/);
+});
+
 test('a saved execution without rows can still open Details', () => {
   const html = renderGrid({ hasDetails: true, includeResult: false });
   assert.match(html, /data-result-view="grid"[^>]+aria-selected="true"/);

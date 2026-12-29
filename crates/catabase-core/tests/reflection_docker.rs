@@ -51,6 +51,7 @@ async fn statement_history_records_manual_transactions_reviewed_edits_and_atomic
     )
     .await?;
     let update = RowUpdate {
+        action: Default::default(),
         schema: fixture.columns[0].table_schema.clone().unwrap(), table: "catabase_history_probe".into(), key_columns: vec!["id".into()],
         overwrite_changed_cells: false,
         default_columns: Vec::new(),
@@ -662,6 +663,7 @@ async fn arrays_decode_and_edit_losslessly_on_docker() -> Result<(), Box<dyn Err
     .await?;
     let schema = fixture.columns[0].table_schema.clone().unwrap();
     let mut update = RowUpdate {
+        action: Default::default(),
         schema, table: "catabase_array_probe".into(), key_columns: vec!["id".into()],
         overwrite_changed_cells: false,
         default_columns: Vec::new(),
@@ -1162,6 +1164,7 @@ async fn reflected_queries_have_no_metadata_round_trips_and_writes_still_revalid
         .batch_execute("ALTER TABLE catabase_reflection_probe DROP CONSTRAINT reflection_probe_pk")
         .await?;
     let update = RowUpdate {
+        action: Default::default(),
         schema: fixture.columns[0].table_schema.clone().unwrap(),
         table: "catabase_reflection_probe".into(),
         key_columns: vec!["tenant".into(), "id".into()],

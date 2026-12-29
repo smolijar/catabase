@@ -65,7 +65,7 @@ export const api = {
   explainQuery: (request: ExplainRequest) => invoke<ExplainResult>('explain_query', { request }),
   shareExplain: (request: ShareExplainRequest) => invoke<{ url: string }>('share_explain', { request }),
   openExplainLink: (url: string) => invoke<void>('open_explain_link', { url }),
-  previewRowUpdates: (updates: RowUpdate[], columns: ColumnMeta[], key: RowKey, context: EditContext) =>
+  previewRowUpdates: (updates: RowUpdate[], columns: ColumnMeta[], key: RowKey | null, context: EditContext) =>
     invoke<RowUpdatePreview>('preview_row_updates', { updates, columns, key, context }),
   applyRowUpdates: (connectionId: string, queryToken: string, updates: RowUpdate[], preview: RowUpdatePreview) =>
     invoke<ApplyUpdatesResult>('apply_row_updates', { connectionId, queryToken, updates, preview }),

@@ -15,7 +15,7 @@ export interface EditTarget {
 // unsupported extension-type placeholders must never become original values.
 const EDIT_TYPES = new Set(['bool', 'int2', 'int4', 'int8', 'numeric', 'float4', 'float8', 'text', 'varchar', 'bpchar', 'name', 'uuid', 'json', 'jsonb', 'date', 'timestamp', 'timestamptz']);
 
-function supportedColumn(column: ColumnMeta, rows: Record<string, unknown>[]) {
+export function supportedColumn(column: ColumnMeta, rows: Record<string, unknown>[]) {
   if (!column.typeOid) return false;
   if (column.isEnum) return rows.every((row) => row[column.name] === null || typeof row[column.name] === 'string');
   const element = arrayElementType(column.typeName);
@@ -59,8 +59,7 @@ export function assessRowEditing(result: QueryResult | null, rows = result?.rows
       reason = 'The result repeats the same row key. Return each source row once before editing.';
       continue;
     }
-    const editableColumns = columns.filter((column) => !column.generated && supportedColumn(column, rows));
-    if (!editableColumns.length) return unavailable('The result has no supported, non-generated source columns to edit.');
+    const editableColumns = columns.filter((column) => !column.generated && !column.identity && supportedColumn(column, rows));
     return { target: { schema: schema!, table: table!, key, keyColumns, editableColumns }, reason: '' };
   }
   return unavailable(reason);

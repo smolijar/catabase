@@ -15,9 +15,42 @@ use crate::{
     pg::row_to_json, row_keys::load_row_keys,
 };
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum RowAction {
+    #[default]
+    Update,
+    Insert {
+        returning: Vec<String>,
+    },
+    Clone {
+        copy: Vec<String>,
+        returning: Vec<String>,
+    },
+    Delete,
+}
+
+impl RowAction {
+    fn returning(&self) -> &[String] {
+        match self {
+            Self::Insert { returning } | Self::Clone { returning, .. } => returning,
+            _ => &[],
+        }
+    }
+
+    fn copied(&self) -> &[String] {
+        match self {
+            Self::Clone { copy, .. } => copy,
+            _ => &[],
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RowUpdate {
+    #[serde(default)]
+    pub action: RowAction,
     pub schema: String,
     pub table: String,
     #[serde(default)]
@@ -34,7 +67,10 @@ pub struct RowUpdate {
 #[serde(rename_all = "camelCase")]
 pub struct ApplyUpdatesResult {
     pub updated_rows: usize,
+    pub inserted_rows: usize,
+    pub deleted_rows: usize,
     pub in_transaction: bool,
+    /// One RETURNING result per statement, including generated values for new rows.
     pub default_values: Vec<Option<Value>>,
 }
 
@@ -103,7 +139,7 @@ fn check_batch_size(updates: &[RowUpdate]) -> Result<(), CoreError> {
 
 fn stale_preview() -> CoreError {
     CoreError::message(
-        "The edits or source metadata changed since review. Refresh the result and review the changes again. No rows were updated.",
+        "The edits or source metadata changed since review. Refresh the result and review the changes again. No changes were applied.",
     )
 }
 
@@ -112,10 +148,17 @@ fn stale_preview() -> CoreError {
 pub fn preview_row_updates(
     updates: &[RowUpdate],
     columns: &[ColumnMeta],
-    key: &RowKey,
+    key: Option<&RowKey>,
     context: EditContext,
 ) -> Result<RowUpdatePreview, CoreError> {
     check_batch_size(updates)?;
+    let first = &updates[0];
+    if updates
+        .iter()
+        .any(|u| u.schema != first.schema || u.table != first.table)
+    {
+        return Err(CoreError::message("Review changes to one table at a time."));
+    }
     let referenced = updates
         .iter()
         .flat_map(|update| {
@@ -124,13 +167,15 @@ pub fn preview_row_updates(
                 .keys()
                 .chain(update.values.keys())
                 .chain(&update.default_columns)
+                .chain(update.action.copied())
+                .chain(update.action.returning())
         })
         .collect::<BTreeSet<_>>();
     let mut source = HashMap::new();
     let mut metadata = HashMap::new();
     for column in columns {
-        if column.table_schema.as_ref() != Some(&key.schema)
-            || column.table_name.as_ref() != Some(&key.table)
+        if column.table_schema.as_ref() != Some(&first.schema)
+            || column.table_name.as_ref() != Some(&first.table)
         {
             continue;
         }
@@ -151,7 +196,7 @@ pub fn preview_row_updates(
         metadata.insert(
             name.clone(),
             EditableColumn {
-                generated: column.generated,
+                generated: column.generated || column.identity,
                 ty: Type::from_oid(column.type_oid),
             },
         );
@@ -165,7 +210,7 @@ pub fn preview_row_updates(
     }
     statements.push(boundary.begin);
     for update in updates {
-        let prepared = build_update_sql(update, &metadata, std::slice::from_ref(key))?;
+        let prepared = build_update_sql(update, &metadata, key.map_or(&[], std::slice::from_ref))?;
         statements.push(render_update_sql(&prepared));
     }
     statements.push(boundary.finish);
@@ -297,8 +342,18 @@ async fn apply_updates(
                 rollback(client, in_transaction, &savepoint, observer).await?;
                 return Err(error);
             }
+            let inserted_rows = updates
+                .iter()
+                .filter(|u| matches!(u.action, RowAction::Insert { .. } | RowAction::Clone { .. }))
+                .count();
+            let deleted_rows = updates
+                .iter()
+                .filter(|u| matches!(u.action, RowAction::Delete))
+                .count();
             Ok(ApplyUpdatesResult {
-                updated_rows: updates.len(),
+                updated_rows: updates.len() - inserted_rows - deleted_rows,
+                inserted_rows,
+                deleted_rows,
                 in_transaction,
                 default_values,
             })
@@ -367,7 +422,7 @@ async fn apply_batch(
     preview: Option<&RowUpdatePreview>,
 ) -> Result<Vec<Option<Value>>, CoreError> {
     let mut tables = HashMap::new();
-    // Validate the entire batch before executing even the first UPDATE. A
+    // Validate the entire batch before executing even the first write. A
     // rollback cannot undo all trigger side effects (e.g. sequence advances).
     let mut batch = Vec::with_capacity(updates.len());
     for (index, update) in updates.iter().enumerate() {
@@ -376,7 +431,7 @@ async fn apply_batch(
         if !tables.contains_key(&table_key) {
             let rows = client
                 .query(
-                    "SELECT a.attname, a.attgenerated <> '', c.oid, a.attnum, a.atttypid
+                    "SELECT a.attname, a.attgenerated <> '' OR a.attidentity <> '', c.oid, a.attnum, a.atttypid
                  FROM pg_class c
                  JOIN pg_namespace n ON n.oid = c.relnamespace
                  JOIN pg_attribute a ON a.attrelid = c.oid
@@ -447,7 +502,7 @@ async fn apply_batch(
             observer.started(&history_sql);
         }
         let start = Instant::now();
-        let result = if update.default_columns.is_empty() {
+        let result = if update.default_columns.is_empty() && update.action.returning().is_empty() {
             client
                 .execute(&prepared.sql, &parameters)
                 .await
@@ -476,7 +531,7 @@ async fn apply_batch(
 fn ensure_one_row(affected: u64, index: usize) -> Result<(), CoreError> {
     if affected != 1 {
         return Err(CoreError::message(format!(
-            "Row {} matched {affected} rows instead of one. The data may have changed; refresh the result and retry. No changes were applied.",
+            "Statement {} matched {affected} rows instead of one. Refresh the result and retry. No changes were applied.",
             index + 1
         )));
     }
@@ -507,9 +562,143 @@ fn build_update_sql(
         .keys()
         .chain(defaults.iter().copied())
         .collect::<BTreeSet<_>>();
-    if changed.is_empty() {
-        return Err(CoreError::message("No changed values were provided."));
+    let copied = update.action.copied();
+    let returning = update.action.returning();
+    for name in update
+        .original
+        .keys()
+        .chain(changed.iter().copied())
+        .chain(copied)
+        .chain(returning)
+    {
+        if !columns.contains_key(name) {
+            return Err(CoreError::message(format!("Unknown source column: {name}")));
+        }
     }
+    for name in changed.iter().copied().chain(copied) {
+        if columns[name].generated {
+            return Err(CoreError::message(format!(
+                "Generated and identity columns are read-only. Cannot edit {name}."
+            )));
+        }
+    }
+    if !matches!(update.action, RowAction::Update) && !defaults.is_empty() {
+        return Err(CoreError::message(
+            "Omit default columns when inserting rows.",
+        ));
+    }
+    let table = format!(
+        "{}.{}",
+        quote_ident(&update.schema),
+        quote_ident(&update.table)
+    );
+    let mut parameters = Vec::new();
+    let mut bind = |name: &str, value: &Value| {
+        parameters.push(EditParameter::new(value, columns[name].ty.as_ref()));
+        format!("${}", parameters.len())
+    };
+    let mut sql = match &update.action {
+        RowAction::Insert { .. } | RowAction::Clone { .. } => {
+            if returning.is_empty()
+                || returning.iter().collect::<BTreeSet<_>>().len() != returning.len()
+            {
+                return Err(CoreError::message(
+                    "Choose distinct source columns to return after inserting.",
+                ));
+            }
+            if copied.iter().any(|name| changed.contains(name))
+                || copied.iter().collect::<BTreeSet<_>>().len() != copied.len()
+            {
+                return Err(CoreError::message(
+                    "Provide each inserted column only once.",
+                ));
+            }
+            let names = changed
+                .iter()
+                .copied()
+                .chain(copied)
+                .map(|name| quote_ident(name))
+                .collect::<Vec<_>>();
+            let values = changed
+                .iter()
+                .map(|&name| bind(name, &update.values[name]))
+                .chain(copied.iter().map(|name| quote_ident(name)))
+                .collect::<Vec<_>>();
+            if matches!(update.action, RowAction::Clone { .. }) {
+                let predicates = row_predicate(update, columns, keys, &mut bind)?;
+                if names.is_empty() {
+                    // A zero-column SELECT still checks the clone source and
+                    // inserts one row of defaults only when the source matches.
+                    format!("INSERT INTO {table}\nSELECT FROM {table}\nWHERE {predicates}")
+                } else {
+                    format!(
+                        "INSERT INTO {table} ({})\nSELECT {}\nFROM {table}\nWHERE {predicates}",
+                        names.join(", "),
+                        values.join(", ")
+                    )
+                }
+            } else if names.is_empty() {
+                format!("INSERT INTO {table} DEFAULT VALUES")
+            } else {
+                format!(
+                    "INSERT INTO {table} ({})\nVALUES ({})",
+                    names.join(", "),
+                    values.join(", ")
+                )
+            }
+        }
+        RowAction::Delete => {
+            if !changed.is_empty() {
+                return Err(CoreError::message("A deletion cannot include new values."));
+            }
+            let predicates = row_predicate(update, columns, keys, &mut bind)?;
+            format!("DELETE FROM {table}\nWHERE {predicates}")
+        }
+        RowAction::Update => {
+            if changed.is_empty() {
+                return Err(CoreError::message("No changed values were provided."));
+            }
+            for &name in &changed {
+                if !update.overwrite_changed_cells && !update.original.contains_key(name) {
+                    return Err(CoreError::message(format!(
+                        "Missing original value for {name}; refresh the result before editing."
+                    )));
+                }
+            }
+            let assignments = changed
+                .iter()
+                .map(|&name| {
+                    let value = if defaults.contains(name) {
+                        "DEFAULT".into()
+                    } else {
+                        bind(name, &update.values[name])
+                    };
+                    format!("{} = {value}", quote_ident(name))
+                })
+                .collect::<Vec<_>>()
+                .join(",\n    ");
+
+            let predicates = row_predicate(update, columns, keys, &mut bind)?;
+            format!("UPDATE {table}\nSET {assignments}\nWHERE {predicates}")
+        }
+    };
+    if !defaults.is_empty() || !returning.is_empty() {
+        let names = defaults
+            .into_iter()
+            .chain(returning)
+            .map(|name| quote_ident(name))
+            .collect::<Vec<_>>();
+        sql.push_str(&format!("\nRETURNING {}", names.join(", ")));
+    }
+    Ok(PreparedUpdate { sql, parameters })
+}
+
+fn row_predicate(
+    update: &RowUpdate,
+    columns: &HashMap<String, EditableColumn>,
+    keys: &[RowKey],
+    bind: &mut impl FnMut(&str, &Value) -> String,
+) -> Result<String, CoreError> {
     let key = keys.iter().find(|key| {
         key.schema == update.schema && key.table == update.table
             && !key.columns.is_empty()
@@ -528,46 +717,6 @@ fn build_update_sql(
             "The selected row key is missing a value or contains NULL without NULLS NOT DISTINCT uniqueness. Refresh the result before editing.",
         ));
     }
-    for name in update.original.keys().chain(changed.iter().copied()) {
-        if !columns.contains_key(name) {
-            return Err(CoreError::message(format!("Unknown source column: {name}")));
-        }
-    }
-    for &name in &changed {
-        if columns[name].generated {
-            return Err(CoreError::message(format!(
-                "Generated column {name} cannot be edited."
-            )));
-        }
-        if !update.overwrite_changed_cells && !update.original.contains_key(name) {
-            return Err(CoreError::message(format!(
-                "Missing original value for {name}; refresh the result before editing."
-            )));
-        }
-    }
-    let table = format!(
-        "{}.{}",
-        quote_ident(&update.schema),
-        quote_ident(&update.table)
-    );
-    let mut parameters = Vec::new();
-    let mut bind = |name: &str, value: &Value| {
-        parameters.push(EditParameter::new(value, columns[name].ty.as_ref()));
-        format!("${}", parameters.len())
-    };
-    let assignments = changed
-        .iter()
-        .map(|&name| {
-            let value = if defaults.contains(name) {
-                "DEFAULT".into()
-            } else {
-                bind(name, &update.values[name])
-            };
-            format!("{} = {value}", quote_ident(name))
-        })
-        .collect::<Vec<_>>()
-        .join(",\n    ");
-
     // Put the key first, using its original value even when the key itself changes.
     let mut predicates = Vec::new();
     for name in &key.columns {
@@ -580,7 +729,16 @@ fn build_update_sql(
         });
     }
     if !update.overwrite_changed_cells {
-        for name in changed {
+        let guarded = if matches!(update.action, RowAction::Update) {
+            update
+                .values
+                .keys()
+                .chain(&update.default_columns)
+                .collect::<BTreeSet<_>>()
+        } else {
+            update.original.keys().collect()
+        };
+        for name in guarded {
             if key.columns.contains(name) {
                 continue;
             }
@@ -597,15 +755,7 @@ fn build_update_sql(
         }
     }
     let predicates = predicates.join("\n  AND ");
-    let mut sql = format!("UPDATE {table}\nSET {assignments}\nWHERE {predicates}");
-    if !defaults.is_empty() {
-        let returning = defaults
-            .into_iter()
-            .map(|name| quote_ident(name))
-            .collect::<Vec<_>>();
-        sql.push_str(&format!("\nRETURNING {}", returning.join(", ")));
-    }
-    Ok(PreparedUpdate { sql, parameters })
+    Ok(predicates)
 }
 
 #[derive(Debug, PartialEq)]
@@ -767,6 +917,7 @@ mod tests {
 
     fn update() -> RowUpdate {
         RowUpdate {
+            action: Default::default(),
             schema: "odd\"schema".into(),
             table: "orders".into(),
             key_columns: vec!["id".into(), "tenant_id".into()],
@@ -806,6 +957,8 @@ mod tests {
             column_id: Some(index as i16 + 1),
             nullable: Some(name == "note"),
             generated: false,
+            identity: false,
+            has_default: false,
             primary_key: name != "note",
         })
         .collect::<Vec<_>>();
@@ -815,7 +968,8 @@ mod tests {
             transaction_id: None,
             commit_mode: CommitMode::Smart,
         };
-        let mut preview = preview_row_updates(&edits, &projection, key, context.clone()).unwrap();
+        let mut preview =
+            preview_row_updates(&edits, &projection, Some(key), context.clone()).unwrap();
         let prepared = build_update_sql(&edits[0], &columns(), &keys()).unwrap();
         let sql = &preview.statements;
         assert_eq!(sql.len(), 4);

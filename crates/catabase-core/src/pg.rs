@@ -51,6 +51,10 @@ pub struct ColumnMeta {
     pub column_id: Option<i16>,
     pub nullable: Option<bool>,
     pub generated: bool,
+    #[serde(default)]
+    pub identity: bool,
+    #[serde(default)]
+    pub has_default: bool,
     pub primary_key: bool,
 }
 
@@ -211,6 +215,10 @@ pub struct SchemaColumn {
     pub type_name: String,
     pub nullable: bool,
     pub generated: bool,
+    #[serde(default)]
+    pub identity: bool,
+    #[serde(default)]
+    pub has_default: bool,
     pub primary_key: bool,
 }
 
@@ -460,6 +468,8 @@ fn column_metadata(columns: &[tokio_postgres::Column]) -> Vec<ColumnMeta> {
             table_name: None,
             nullable: None,
             generated: false,
+            identity: false,
+            has_default: false,
             primary_key: false,
         })
         .collect()
@@ -513,7 +523,8 @@ pub async fn introspect_schema_on_client(client: &PgClient) -> Result<SchemaTree
                       AND a.attnum = ANY(pk.conkey)
                 ) AS primary_key,
                 c.oid AS table_oid, a.attnum AS column_id, a.atttypid AS type_oid,
-                pg_catalog.pg_table_is_visible(c.oid) AS visible_in_search_path
+                pg_catalog.pg_table_is_visible(c.oid) AS visible_in_search_path,
+                a.attidentity <> '', a.atthasdef
              FROM pg_class c
              JOIN pg_namespace n ON n.oid = c.relnamespace
              JOIN pg_attribute a ON a.attrelid = c.oid
@@ -538,6 +549,8 @@ pub async fn introspect_schema_on_client(client: &PgClient) -> Result<SchemaTree
             type_name: row.get(4),
             nullable: row.get(5),
             generated: row.get(6),
+            identity: row.get(12),
+            has_default: row.get(13),
             primary_key: row.get(7),
         };
 
@@ -952,6 +965,8 @@ async fn execute_simple(
                         column_id: None,
                         nullable: None,
                         generated: false,
+                        identity: false,
+                        has_default: false,
                         primary_key: false,
                     })
                     .collect();

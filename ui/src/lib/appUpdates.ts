@@ -43,7 +43,7 @@ export function updateInstallBlock(context: {
   if (context.busy) return 'Finish the current operation or close its dialog before updating.';
   if (!context.transactionKnown) return 'Transaction status is unavailable. Recheck the connection before updating.';
   if (context.transactionActive) return 'Commit or roll back the open transaction before updating.';
-  if (context.stagedEdits) return 'Apply or discard staged cell edits in all tabs before updating.';
+  if (context.stagedEdits) return 'Apply or discard staged changes in all tabs before updating.';
   if (context.cellEditing) return 'Finish cell editing in all tabs before updating.';
   return '';
 }

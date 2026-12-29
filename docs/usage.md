@@ -1,6 +1,6 @@
 # Using Catabase
 
-Catabase is a desktop PostgreSQL workspace for writing SQL, inspecting results, reviewing cell edits and revisiting query history. For downloads and source builds, start with the [README](../README.md).
+Catabase is a desktop PostgreSQL workspace for writing SQL, inspecting results, reviewing grid changes and revisiting query history. For downloads and source builds, start with the [README](../README.md).
 
 ## Crash reports
 
@@ -109,25 +109,25 @@ Single-statement results show the actual PostgreSQL enum labels. In a multi-stat
 
 For CSV, open **Export to file…** or **Copy query results…** and choose **CSV**. In the export dialog you can switch between **File** and **Clipboard** and choose the rows to export.
 
-### Review updates before applying
+### Review grid changes before applying
 
-Cell editing requires a complete primary key or usable unique key for an unambiguous source table in the selected columns. Double-click a cell or press Enter to open its details. The editor and staging controls are disabled for expressions, generated columns, unsupported types and read-only results.
+Choose **Rows** above the grid or right-click a cell. On the keyboard, use **Shift+F10**. These actions stage changes in the result tab.
 
-Run a statement on its own to edit rows from a batch result. Enum edits preserve the label exactly and PostgreSQL validates it when applying the change.
+- **Add row** creates a draft even when the query returned zero rows. Fill in cells marked **Required**. Leave **DEFAULT** in place to let PostgreSQL supply the value.
+- **Clone row** copies a row using `INSERT … SELECT`. It includes source columns omitted from the query and carries over staged edits to copied cells. You can change the copy before applying it. PostgreSQL supplies generated and identity values for both new and cloned rows. A single-column primary key uses its database default if available. Otherwise, enter a new key. Check any other unique columns before applying.
+- **Delete row** marks the row for deletion and replaces any pending edits to that row. **Undo deletion** restores those edits. Use **Discard new row** to remove an individual draft.
 
-Drag the divider to resize the Cell details sidebar. The width is saved.
+Add and Clone require direct columns from a single table and matching schema metadata. Select all required columns you need to supply. Updates, clones and deletes need a complete primary or usable unique key in the result. Run a statement on its own to edit rows from a batch result.
 
-Paste text into a selected cell with `Cmd/Ctrl+V` to stage the change for review. Pasting into a foreign-key cell searches the referenced rows so you can choose one from the picker.
+Double-click a cell or press Enter to open its details. Drag the divider to resize the sidebar. The width is saved. Expressions, generated and identity columns, unsupported types and read-only results cannot be edited. Enum edits preserve the label exactly and PostgreSQL validates it on Apply.
 
-Stage values in the cell inspector, then review the generated SQL before applying. Updates identify rows by their original primary or unique key. **Only if unchanged** is on by default and requires the edited cells to still match their original values. Turn it off to overwrite the edited cells by row key. **Set NULL** changes the draft only. You still need to stage it, and non-nullable columns disable the shortcut.
+Paste text into a selected cell with `Cmd/Ctrl+V` to stage the change. **Set NULL** stages SQL NULL for nullable columns. **Set DEFAULT** uses the database default. **Reset** returns a cell to its initial value.
 
-The preview shows the updates, transaction commands and savepoints for a successful apply. Catabase uses a direct `UPDATE` for each edited row. It displays the values inline just as in **History** and sends them to PostgreSQL as bound parameters. For `json` and `json[]` columns, **Only if unchanged** compares the original values using `jsonb` and `jsonb[]`.
+Foreign-key cells use a searchable picker of existing rows. Choices include a compact row preview and key. The first 50 matches are shown. Composite picks stage all projected components together. An incomplete composite selection explains which columns are missing. Previews show committed rows.
 
-Before the first update, Catabase checks the connection, transaction, source columns, row keys and SQL for the entire batch against the preview. If they no longer match, the edits stay staged for review. On failure, History can also show rollback commands.
+**Review** shows all pending operations together with their transaction commands and savepoints. Catabase reads clone sources before updating or deleting any original rows. Values appear inline as in **History** and go to PostgreSQL as bound parameters. **Only if unchanged** checks edited cells for updates and selected editable columns for clones and deletes. It compares `json` and `json[]` using `jsonb` and `jsonb[]`. Turning it off matches by the original key alone.
 
-Foreign-key cells use a searchable picker of existing rows rather than free-form input. Choices include a compact row preview and key; the first 50 matches are shown. Composite picks stage all projected components together. An incomplete composite selection explains which columns are missing. These previews show committed rows, not uncommitted changes in a manual transaction.
-
-Applying changes is atomic. Reviewed edits follow the selected commit mode and remain pending when applied inside an open transaction. Running a new query with staged edits asks before discarding them.
+**Apply changes** verifies the connection, transaction, source columns, row keys and SQL against the preview before the first write. The batch is atomic. If it fails, the changes stay staged and History can show rollback commands. Successful changes follow the selected commit mode. New rows show the values returned by PostgreSQL. Re-run the query to refresh filters, ordering and pagination after adding or removing rows. Running a query with staged changes asks before discarding them.
 
 ### Query timing
 
@@ -143,7 +143,7 @@ These are client-side wall-clock spans. The status-bar duration covers preparati
 
 **Share on Dalibo** defaults on. Launching sends the selected plan, SQL and any optional title/comments to [explain.dalibo.com](https://explain.dalibo.com/); anyone with the resulting link can view them. Leave title/comments empty unless needed. Turn sharing off to keep and copy the plan locally. Sharing failures preserve the plan and offer **Retry sharing**, which uploads that plan without running SQL again. Cancelling an upload stops waiting, but Dalibo may already have received it.
 
-Explain keeps the current result set and staged cell edits. Each completed EXPLAIN execution appears in history.
+Explain keeps the current result set and staged grid changes. Each completed EXPLAIN execution appears in history.
 
 ## Tabs and search
 

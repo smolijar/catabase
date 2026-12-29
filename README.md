@@ -8,7 +8,7 @@
 *Real UI, fictional bookshop data.*
 
 - **SQL editor:** schema-aware completion, foreign-key joins, formatting and find/replace.
-- **Data grid:** typed values, JSON/arrays, paging, CSV/TSV/JSON exports and reviewed cell edits.
+- **Data grid:** typed values, JSON/arrays, paging, CSV/TSV/JSON exports and a shared review for cell edits, new rows, clones and deletions.
 - **Workspace:** saved connections and tabs, global search, transaction history and query timings.
 - **Make it yours:** light/dark themes, connection accents, resizable panels and editor font zoom.
 

@@ -1,6 +1,6 @@
 import type { editor } from 'monaco-editor';
 import type { QueryActivity } from './queryProgress';
-import type { AppError, ExecutionTarget, HistoryEntry, QueryResult, SkippedHistorySnapshot } from './types';
+import type { AppError, CommitFeedback, ExecutionTarget, HistoryEntry, QueryResult, SkippedHistorySnapshot, TxCompletion } from './types';
 
 export interface ResultContext {
   execution: ExecutionTarget;
@@ -31,6 +31,13 @@ export interface PendingChange {
 
 export type CellEdit = { value: unknown } | { action: 'reset' | 'default' };
 
+export type NewRow = { rowIndex: number; edits: Record<string, CellEdit> } & (
+  | { kind: 'insert' }
+  | { kind: 'clone'; sourceIndex: number }
+);
+export type RowDraft = NewRow | { kind: 'delete'; rowIndex: number; replaced?: PendingChange[] };
+export type StagedChange = PendingChange | RowDraft;
+
 export interface HistorySnapshotCandidate extends SkippedHistorySnapshot {
   result: QueryResult;
 }
@@ -41,8 +48,17 @@ export interface ResultTab {
   data: QueryResult | null;
   error: AppError | null;
   originalRows: Record<string, unknown>[];
-  pendingChanges: PendingChange[];
+  pendingChanges: StagedChange[];
   editMode: boolean;
+  rowsChanged?: boolean;
+  beforeApply?: {
+    transactionId: string;
+    rows: QueryResult['rows'];
+    rowCount: number;
+    totalRows?: bigint;
+    rowsChanged?: boolean;
+    rolledBack?: boolean;
+  };
   totalRows?: bigint;
   historySnapshotCandidates?: HistorySnapshotCandidate[];
   savedSnapshot?: { entryId: number; state: 'unloaded' | 'loading' | 'failed'; message?: string };
@@ -92,7 +108,39 @@ export function placeResults(tab: WorkspaceTab, incoming: ResultTab[], append: b
   return { results, activeResultId };
 }
 
+export function appliedGridChanges(result: ResultTab, rows: QueryResult['rows'], feedback: CommitFeedback, structural: boolean): Partial<ResultTab> {
+  const data = result.data!;
+  // Grid edits replace rows immutably. Keep the first snapshot across repeated
+  // Apply operations in one transaction, without copying the entire result.
+  const beforeApply = feedback.outcome === 'pending' && feedback.transactionId
+    ? result.beforeApply ?? {
+        transactionId: feedback.transactionId, rows: result.originalRows, rowCount: data.rowCount,
+        totalRows: result.totalRows, rowsChanged: result.rowsChanged
+      }
+    : undefined;
+  return {
+    data: { ...data, rows, rowCount: rows.length, commitFeedback: feedback },
+    originalRows: rows, pendingChanges: [], editMode: false, beforeApply,
+    ...(structural && { totalRows: undefined, rowsChanged: true })
+  };
+}
+
+export function finishGridTransaction(result: ResultTab, completion: TxCompletion): ResultTab {
+  if (result.beforeApply?.transactionId !== completion.id) return result;
+  if (completion.outcome !== 'rolledBack') return { ...result, beforeApply: undefined };
+  // Preserve any later, unapplied work until the user discards those drafts.
+  const rollback = { ...result, beforeApply: { ...result.beforeApply, rolledBack: true } };
+  return result.pendingChanges.length ? rollback : discardResultEdits(rollback);
+}
+
 export function discardResultEdits(result: ResultTab): ResultTab {
+  if (result.beforeApply?.rolledBack && result.data) {
+    const { rows, rowCount, rowsChanged, totalRows } = result.beforeApply;
+    return {
+      ...result, pendingChanges: [], editMode: false, originalRows: rows, rowsChanged, totalRows,
+      beforeApply: undefined, data: { ...result.data, rows, rowCount }
+    };
+  }
   if (!result.editMode && !result.pendingChanges.length) return result;
   return {
     ...result, pendingChanges: [], editMode: false,

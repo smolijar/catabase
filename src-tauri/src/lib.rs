@@ -230,14 +230,24 @@ impl AppliedRows {
         outcome: CommitOutcome,
         transaction_id: Option<String>,
     ) -> Self {
-        let affected_rows = Some(result.updated_rows);
+        let affected_rows = Some(result.updated_rows + result.inserted_rows + result.deleted_rows);
+        let verb = match (
+            result.updated_rows,
+            result.inserted_rows,
+            result.deleted_rows,
+        ) {
+            (_, 0, 0) => "updated",
+            (0, _, 0) => "inserted",
+            (0, 0, _) => "deleted",
+            _ => "affected",
+        };
         Self {
             result,
             commit_feedback: CommitFeedback {
                 outcome,
                 transaction_id,
                 affected_rows,
-                row_verb: Some("updated"),
+                row_verb: Some(verb),
             },
         }
     }
@@ -693,10 +703,10 @@ async fn execute_query(
 async fn preview_row_updates(
     updates: Vec<RowUpdate>,
     columns: Vec<ColumnMeta>,
-    key: RowKey,
+    key: Option<RowKey>,
     context: EditContext,
 ) -> Result<RowUpdatePreview, AppError> {
-    catabase_core::row_updates::preview_row_updates(&updates, &columns, &key, context)
+    catabase_core::row_updates::preview_row_updates(&updates, &columns, key.as_ref(), context)
         .map_err(Into::into)
 }
 

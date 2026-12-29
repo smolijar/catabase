@@ -82,6 +82,8 @@ export interface ColumnMeta {
   columnId?: number | null;
   nullable?: boolean | null;
   generated: boolean;
+  identity?: boolean;
+  hasDefault?: boolean;
   primaryKey: boolean;
 }
 
@@ -145,6 +147,7 @@ export interface RowKey {
 }
 
 export interface RowUpdate {
+  action?: { kind: 'insert'; returning: string[] } | { kind: 'clone'; copy: string[]; returning: string[] } | { kind: 'delete' };
   schema: string;
   table: string;
   keyColumns: string[];
@@ -170,6 +173,8 @@ export interface RowUpdatePreview {
 
 export interface ApplyUpdatesResult {
   updatedRows: number;
+  insertedRows: number;
+  deletedRows: number;
   inTransaction: boolean;
   defaultValues?: (Record<string, unknown> | null)[];
   commitFeedback: CommitFeedback;
@@ -239,6 +244,8 @@ export interface SchemaColumn {
   typeName: string;
   nullable: boolean;
   generated: boolean;
+  identity?: boolean;
+  hasDefault?: boolean;
   primaryKey: boolean;
 }
 
