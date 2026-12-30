@@ -1,3 +1,4 @@
+import type { QueryPlan, RunReview } from './executionReview';
 import { invoke } from '@tauri-apps/api/core';
 import type { UpdaterStatus, UpdateCheck, UpdateRelease } from './appUpdates';
 import type { ExplainRequest, ExplainResult, ShareExplainRequest } from './explain';
@@ -58,8 +59,9 @@ export const api = {
   setPoolSize: (poolSize: number) => invoke<number>('set_pool_size', { poolSize }),
   setResultLimits: (limits: ResultLimits) => invoke<ResultLimits>('set_result_limits', { limits }),
   splitSql: (sql: string, editorBoundaries = true) => invoke<StatementRange[]>('split_sql', { sql, editorBoundaries }),
-  executeQuery: (sql: string, queryToken: string, offset = 0, pageSize?: number, connectionId?: string, readOnlyReplay = false, captureBatchResults = false) =>
-    invoke<QueryExecution>('execute_query', { sql, queryToken, offset, pageSize, connectionId, readOnlyReplay, captureBatchResults }),
+  reviewQuery: (sql: string) => invoke<RunReview>('review_query', { sql }),
+  executeQuery: (sql: string, queryToken: string, offset = 0, pageSize?: number, connectionId?: string, readOnlyReplay = false, captureBatchResults = false, reviewedPlan?: QueryPlan) =>
+    invoke<QueryExecution>('execute_query', { sql, queryToken, offset, pageSize, connectionId, readOnlyReplay, captureBatchResults, reviewedPlan }),
   countResultRows: (sql: string, queryToken: string, connectionId: string, historyEntryId?: number) =>
     invoke<QueryExecution>('execute_query', { sql, queryToken, offset: 0, connectionId, countRows: { historyEntryId } }),
   explainQuery: (request: ExplainRequest) => invoke<ExplainResult>('explain_query', { request }),

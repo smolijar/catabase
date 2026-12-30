@@ -1,3 +1,4 @@
+import type { BatchSummary } from './executionReview';
 import type { editor } from 'monaco-editor';
 import type { QueryActivity } from './queryProgress';
 import type { AppError, CommitFeedback, ExecutionTarget, HistoryEntry, QueryResult, SkippedHistorySnapshot, TxCompletion } from './types';
@@ -43,6 +44,7 @@ export interface HistorySnapshotCandidate extends SkippedHistorySnapshot {
 }
 
 export interface ResultTab {
+  batchSummary?: BatchSummary;
   id: string;
   context: ResultContext;
   data: QueryResult | null;
@@ -101,7 +103,7 @@ export function createResultTab(
 }
 
 export function placeResults(tab: WorkspaceTab, incoming: ResultTab[], append: boolean, pendingId: string | null = null): Pick<WorkspaceTab, 'results' | 'activeResultId'> {
-  const first = incoming.find(result => result.error)?.id ?? incoming[0]?.id ?? null;
+  const first = incoming[0]?.batchSummary ? incoming[0].id : incoming.find(result => result.error)?.id ?? incoming[0]?.id ?? null;
   if (!append) return { results: incoming, activeResultId: first };
   const results = [...tab.results.filter(result => result.id !== pendingId), ...incoming];
   const activeResultId = pendingId && tab.activeResultId && tab.activeResultId !== pendingId ? tab.activeResultId : first;

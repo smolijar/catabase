@@ -870,6 +870,110 @@ fn prepare_batch(
     (sent_sql, segments)
 }
 
+/// Execute an approved, independent batch on a single idle connection. Wait
+/// for ReadyForQuery (including deferred errors) before recording success or
+/// starting the next statement. No automatic retry is safe on this path.
+pub async fn execute_separately(
+    client: &PgClient,
+    sql: &str,
+    offset: usize,
+    page_size: Option<usize>,
+    cancelled: Option<&AtomicBool>,
+    reflection: &ReflectionCache,
+    observer: &dyn StatementObserver,
+) -> Result<QueryResult, CoreError> {
+    crate::validate_transaction_sql(sql)?;
+    let statements = crate::split_statements(sql);
+    if statements.len() < 2 || !batch_has_simple_boundaries(sql) {
+        return Err(CoreError::message(
+            "Cannot safely split this batch. Run the statements individually.",
+        ));
+    }
+    let page_size = page_size.map(|size| size.clamp(1, MAX_QUERY_PAGE_SIZE));
+    let mut total = QueryTimings {
+        prepare_ms: 0.0,
+        metadata_ms: 0.0,
+        execute_fetch_ms: 0.0,
+        decode_ms: 0.0,
+        total_ms: 0.0,
+        prepare_mode: PrepareMode::Separate,
+        metadata_source: MetadataSource::NotNeeded,
+        metadata_queries: 0,
+        command: None,
+    };
+    let mut last = QueryResult::command(0, 0);
+    for range in statements {
+        check_query_cancelled(cancelled)?;
+        let limited = page_size.and_then(|size| auto_limit_sql(&range.text, offset, size));
+        let sent = limited.as_deref().unwrap_or(&range.text);
+        let invalidates =
+            crate::classify_statement(&range.text) != crate::StatementKind::SelectLike;
+        if invalidates {
+            reflection.invalidate();
+        }
+        let start = Instant::now();
+        observer.started(sent);
+        let result = execute_reflected(
+            client,
+            sent,
+            limited.as_ref().and(page_size),
+            cancelled,
+            reflection,
+            Some(observer),
+        )
+        .await;
+        if invalidates {
+            reflection.invalidate();
+        }
+        observer.progress(QueryStage::SavingHistory);
+        last = match result {
+            Ok(result) => result,
+            Err(error) => {
+                let position = original_error_position(&error).map(|pos| {
+                    let before = sql[..range.start].chars().count();
+                    let mut local = pos.saturating_sub(1);
+                    if let Some((at, clause)) = limited
+                        .as_ref()
+                        .and_then(|_| auto_limit_clause(&range.text, offset, page_size?))
+                    {
+                        local -= local
+                            .saturating_sub(range.text[..at].chars().count())
+                            .min(clause.len());
+                    }
+                    before + local + 1
+                });
+                observer.batch_error(&range, sent, &error, start.elapsed().as_millis(), position);
+                return Err(error);
+            }
+        };
+        if let Some(t) = &last.timings {
+            total.prepare_ms += t.prepare_ms;
+            total.metadata_ms += t.metadata_ms;
+            total.execute_fetch_ms += t.execute_fetch_ms;
+            total.decode_ms += t.decode_ms;
+            total.total_ms += t.total_ms;
+            total.metadata_queries += t.metadata_queries;
+            if t.metadata_source != MetadataSource::NotNeeded {
+                total.metadata_source = t.metadata_source;
+            }
+        }
+        observer.batch_result(&range, sent, &mut last);
+    }
+    last.duration_ms = total.total_ms as u128;
+    last.timings = Some(total);
+    Ok(last)
+}
+
+fn original_error_position(error: &CoreError) -> Option<usize> {
+    let CoreError::Postgres(pg) = error else {
+        return None;
+    };
+    match pg.as_db_error()?.position()? {
+        tokio_postgres::error::ErrorPosition::Original(position) => Some(*position as usize),
+        _ => None, // Internal positions refer to a function's own SQL.
+    }
+}
+
 async fn execute_simple(
     client: &PgClient,
     sql: &str,
@@ -898,17 +1002,7 @@ async fn execute_simple(
             Ok(None) => break,
             Err(error) => {
                 let error = CoreError::from(error);
-                let sent_position = match &error {
-                    CoreError::Postgres(pg) => {
-                        pg.as_db_error().and_then(|db| match db.position() {
-                            Some(tokio_postgres::error::ErrorPosition::Original(position)) => {
-                                Some(*position as usize)
-                            }
-                            _ => None, // Internal positions refer to a function's own SQL.
-                        })
-                    }
-                    _ => None,
-                };
+                let sent_position = original_error_position(&error);
                 let sent_byte = sent_position.and_then(|position| {
                     sent_sql
                         .char_indices()

@@ -3,15 +3,18 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
 import type { ViteDevServer } from 'vite';
+import type { RunRoute } from '../src/lib/executionReview.ts';
 
 let server: ViteDevServer;
 let renderDialog: (initialConnectionId?: string) => string;
 let renderBatch: (statements: string[]) => string;
+let renderReview: (route: RunRoute) => string;
 
 before(async () => {
   server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), server: { middlewareMode: true, watch: null, hmr: false, ws: false }, appType: 'custom' });
   const { default: Dialog } = await server.ssrLoadModule('/src/components/ResumeConnectionDialog.svelte');
   const { default: Batch } = await server.ssrLoadModule('/src/components/RunBatchDialog.svelte');
+  const { default: Review } = await server.ssrLoadModule('/src/components/ExecutionReview.svelte');
   const { render } = await server.ssrLoadModule('svelte/server');
   const connection = { id: 'production', name: 'Production <admin>', username: 'postgres', password: 'must-not-render-secret', database: 'production_db', host: 'prod.example.invalid', port: 5432, ssl: true };
   const appearance = { color: 'red', environment: 'PROD ROOT' };
@@ -22,6 +25,35 @@ before(async () => {
   renderBatch = statements => render(Batch, { props: {
     connection, appearance, statements, themeKey: 'tuxedo', onConfirm: () => {}, onClose: () => {}
   } }).body;
+  renderReview = route => render(Review, { props: {
+    review: {
+      plan: { mode: route === 'autoBatch' ? 'auto' : 'smart', route, command: 'CREATE INDEX CONCURRENTLY' },
+      statements: ['CREATE INDEX CONCURRENTLY a ON t(id)', 'CREATE INDEX CONCURRENTLY b ON t(foo)']
+    },
+    connection, appearance, themeKey: 'tuxedo', onConfirm: () => {}, onClose: () => {}, onChangeMode: () => {}
+  } }).body;
+});
+
+test('independent commits show their SQL and consequences with Cancel initially focused', () => {
+  for (const route of ['autoBatch', 'smartOutside'] as const) {
+    const html = renderReview(route);
+    assert.match(html, /stops at the first error/);
+    assert.match(html, /commits immediately/);
+    assert.match(html, /Don’t show this again/);
+    assert.match(html, /PROD ROOT/);
+    assert.match(html, /Run separately/);
+    assert.match(html, /<button[^>]*autofocus[^>]*>Cancel/);
+    assert.doesNotMatch(html, /must-not-render-secret|<admin>/);
+    assert.equal((html.match(/aria-label="SQL preview"/g) ?? []).length, 2);
+  }
+});
+
+test('blocked selections cannot be approved or suppressed, even when switching modes', () => {
+  for (const route of ['manualBlocked', 'transactionOpen', 'explicitTransaction', 'mixed'] as const) {
+    const html = renderReview(route);
+    assert.doesNotMatch(html, /Don’t show this again|Run separately|Run and commit/);
+    assert.equal(html.includes('Switch to Auto-commit'), route === 'manualBlocked');
+  }
 });
 
 test('batch review shows each of the first five statements separately and counts the rest', () => {

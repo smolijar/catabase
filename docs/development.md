@@ -139,7 +139,9 @@ Do not enable these tests in ordinary CI or point them at production connections
 
 ## Execution and metadata
 
-The result fetcher prepares single statements before execution. PostgreSQL supplies column headers even for empty results, and the driver resolves custom types before streaming rows. Separate preparation adds one round trip to SELECT-like queries and avoids the driver's custom type deadlock. Compound batches execute as a single simple-protocol request. [Driver issue](https://github.com/rust-postgres/rust-postgres/pull/1348)
+The result fetcher prepares single statements before execution. PostgreSQL supplies column headers even for empty results, and the driver resolves custom types before streaming rows. Separate preparation adds one round trip to SELECT-like queries and avoids the driver's [custom type deadlock](https://github.com/rust-postgres/rust-postgres/pull/1348).
+
+SQL review and execution use the same transaction plan. Execution checks the plan under the transaction lock before sending any batch statement. Outside an open transaction, Auto-commit batches and Smart commit exceptions use one checked-out connection and wait for each statement to finish before sending the next. The first error stops execution. Other batches retain the single simple-protocol request. Grid edits have their own atomic review and apply path.
 
 Auto-transaction mode classifies SQL with a recursive PostgreSQL AST visitor before execution. Read-only CTEs stay outside a held transaction; nested writes, row locks, unsupported syntax and unknown functions trigger a tracked `BEGIN`. Static classification is a UX safeguard, not a database permission boundary: PostgreSQL still resolves custom function overloads, operators and casts. Automatic paging/export rejects statements classified as unsafe and also uses a server-enforced read-only transaction.
 

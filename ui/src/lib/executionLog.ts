@@ -33,13 +33,15 @@ export function statementOutcome(entry: HistoryEntry): string {
 }
 
 function transactionSummary(transaction: NonNullable<HistoryEntry['transaction']>): string {
+  const batch = transaction.kind === 'batch';
   const status = {
-    active: 'open · pending commit',
+    active: batch ? 'running' : 'open · pending commit',
     finished: 'finished',
+    stopped: 'stopped · earlier commits kept',
     rolledBack: 'rolled back',
     interrupted: 'interrupted · outcome unconfirmed'
   }[transaction.status];
-  return `Transaction ${transaction.id} · ${status}`;
+  return `${batch ? 'SQL batch' : 'Transaction'} ${transaction.id} · ${status}`;
 }
 
 export function formatExecutionLog(entry: HistoryEntry, connection: string): string {

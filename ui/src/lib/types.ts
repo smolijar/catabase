@@ -211,7 +211,7 @@ export interface HistoryEntry {
 export interface HistoryTransaction {
   id: string;
   kind: 'manual' | 'auto' | 'review' | 'batch';
-  status: 'active' | 'finished' | 'rolledBack' | 'interrupted';
+  status: 'active' | 'finished' | 'rolledBack' | 'interrupted' | 'stopped';
   statementCount: number;
 }
 

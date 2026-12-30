@@ -28,6 +28,11 @@
   import TransactionActivity from './components/TransactionActivity.svelte';
   import DiagnosticDialog from './components/DiagnosticDialog.svelte';
   import ResumeConnectionDialog from './components/ResumeConnectionDialog.svelte';
+  import ExecutionReview from './components/ExecutionReview.svelte';
+  import BatchOutcome from './components/BatchOutcome.svelte';
+  import RunConfirmationSettings from './components/RunConfirmationSettings.svelte';
+  import { independent, resetConfirmations, reviewDialog, setConfirmation, summarizeBatch } from './lib/executionReview';
+  import type { RunReview } from './lib/executionReview';
   import RunBatchDialog from './components/RunBatchDialog.svelte';
   import type { DiagnosticReport } from './lib/diagnostics';
   import CommitModeSelect from './components/CommitModeSelect.svelte';
@@ -243,7 +248,9 @@
   let connections: ConnectionRecord[] = [];
   let lastConnectionId: string | null = null;
   let queryPreparing = false;
-  let reconnectReview: { connectionId: string; statements: string[]; resolve: (connection: ConnectionRecord | null) => void } | null = null;
+  let reconnectReview: { connectionId: string; review: RunReview; resolve: (connection: ConnectionRecord | null) => void } | null = null;
+  let confirmationRevision = 0;
+  let executionReview: { connection: ConnectionRecord; review: RunReview; resolve: (action: 'run' | 'skip' | 'cancel' | 'switch') => void } | null = null;
   let batchReview: { connection: ConnectionRecord; statements: string[]; resolve: (approved: boolean) => void } | null = null;
   let connectionOrder: string[] = [];
   let connectionList: HTMLUListElement | undefined;
@@ -1508,8 +1515,18 @@
         execution: { sql: statement.text, start: context.execution.start + statement.start, end: context.execution.start + statement.end },
         historyEntryIds: historyEntryId == null ? undefined : [historyEntryId]
       };
-      return [createResultTab(crypto.randomUUID(), statementContext, result && feedback ? { ...result, commitFeedback: feedback } : result, result ? null : error, skippedHistorySnapshot)];
+      const data = result && feedback ? {
+        ...result,
+        commitFeedback: { ...feedback, affectedRows: rowVerb ? result.rowCount : null, rowVerb: rowVerb ?? null }
+      } : result;
+      return [createResultTab(crypto.randomUUID(), statementContext, data, result ? null : error, skippedHistorySnapshot)];
     });
+  }
+
+  function resolveExecutionReview(action: 'run' | 'skip' | 'cancel' | 'switch') {
+    const current = executionReview;
+    executionReview = null;
+    current?.resolve(action);
   }
 
   function resolveBatchReview(approved: boolean) {
@@ -1616,6 +1633,8 @@
     const draftSql = sql;
     let connectionId = activeConnection?.id ?? null;
     let reconnecting: ConnectionRecord | null = null;
+    let review: RunReview;
+    const wasDisconnected = !connectionId;
     let target: ExecutionTarget = { sql: draftSql.trim(), start: draftSql.length - draftSql.trimStart().length, end: draftSql.trimEnd().length };
     let targetMs = 0;
     const editor = editorRef;
@@ -1627,24 +1646,18 @@
     try {
       target = editor ? await editor.getExecutionTarget(api.splitSql) : target;
       if (!target.sql) { flash('No query to execute.'); return; }
-      const split = await api.splitSql(target.sql, false);
+      review = await api.reviewQuery(target.sql);
       targetMs = performance.now() - targetStart;
       if (!stillCurrent()) return;
-      if (!split.length) { flash('No query to execute.'); return; }
-      const statements = split.length === 1 ? [target.sql] : split.map(statement => statement.text);
+      const { statements, plan } = review;
+      if (!statements.length) { flash('No query to execute.'); return; }
       const replacedEdits = append ? 0 : resultTabs.reduce((count, item) => count + item.pendingChanges.length, 0);
       if (replacedEdits) {
         if (!await confirmDiscardForRun(replacedEdits)) return;
         await tick();
         if (!stillCurrent()) return;
       }
-      if (activeConnection && statements.length > 2) {
-        const connection = activeConnection;
-        const approved = await new Promise<boolean>(resolve => {
-          batchReview = { connection, statements, resolve };
-        });
-        if (!approved || !stillCurrent() || !activeConnection || !sameConnectionSettings(activeConnection, connection)) return;
-      } else if (!connectionId) {
+      if (!connectionId) {
         const candidate = resumeConnection(connections, initialAssociation, connectionScope === 'global' ? globalConnectionId ?? lastConnectionId : lastConnectionId, focusedConnectionLocked);
         if (!candidate) {
           if (focusedConnectionLocked) throw new Error('This tab’s locked connection is unavailable. Unlock it from the tab menu to choose another.');
@@ -1652,7 +1665,7 @@
           return;
         }
         const reviewed = await new Promise<ConnectionRecord | null>(resolve => {
-          reconnectReview = { connectionId: candidate.id, statements, resolve };
+          reconnectReview = { connectionId: candidate.id, review, resolve };
         });
         if (!reviewed || !stillCurrent()) return;
         if (focusedConnectionLocked && reviewed.id !== initialAssociation) throw new Error('Unlock this tab before changing its connection.');
@@ -1674,7 +1687,35 @@
         connectionId = connected.id;
         await loadConnections();
         if (!stillCurrent(connectionId)) return;
+        connectionMutation = null;
       }
+
+      const connection = activeConnection;
+      if (!connection || connection.id !== connectionId) return;
+      const dialog = reviewDialog(review, connection, wasDisconnected);
+      if (dialog === 'batch') {
+        const approved = await new Promise<boolean>(resolve => {
+          batchReview = { connection, statements, resolve };
+        });
+        if (!approved) return;
+      } else if (dialog === 'execution') {
+        const action = await new Promise<'run' | 'skip' | 'cancel' | 'switch'>(resolve => {
+          executionReview = { connection, review, resolve };
+        });
+        if (action === 'cancel' || !stillCurrent(connectionId) || !activeConnection || !sameConnectionSettings(activeConnection, connection)) return;
+        if (action === 'switch') {
+          await setCommitMode('auto');
+          return;
+        }
+        if (!independent(plan.route)) return;
+        if (action === 'skip') {
+          try {
+            setConfirmation(connection, plan.route, false);
+            confirmationRevision++;
+          } catch { flash('Could not save confirmation preferences.', true); }
+        }
+      }
+      if (!stillCurrent(connectionId) || !activeConnection || !sameConnectionSettings(activeConnection, connection)) return;
     } catch (error) {
       if (activeTab === tabId && !closingWorkspace) {
         const failure = normalizeAppError(error);
@@ -1696,6 +1737,7 @@
     const timeline = (recorded?: QueryProgressStep[]) => finishQueryProgress({
       startedAt: op.startedAt, elapsedMs: performance.now() - timingStart, steps: op.progress?.steps ?? []
     }, recorded);
+    const separateBatch = independent(review.plan.route) && review.statements.length > 1;
     const placeholder = createResultTab(crypto.randomUUID(), context, null);
     const pendingId = placeholder.id;
     op.resultId = pendingId;
@@ -1707,7 +1749,7 @@
       void loadConnectionStats();
       const invokeStart = performance.now();
       rememberConnection(op.connectionId);
-      const { statements, progress, skippedHistorySnapshot, batchStatementsReplayable, ...next } = await connectionTester.query(op.connectionId, () => api.executeQuery(target.sql, op.token, 0, undefined, op.connectionId, false, true));
+      const { statements, progress, skippedHistorySnapshot, batchStatementsReplayable, ...next } = await connectionTester.query(op.connectionId, () => api.executeQuery(target.sql, op.token, 0, undefined, op.connectionId, false, true, review.plan));
       const invokeEnd = performance.now();
       if (!isCurrentOperation(op)) return;
       const completed = timeline(progress);
@@ -1715,6 +1757,11 @@
         : [createResultTab(crypto.randomUUID(), {
             ...context, historyEntryIds: next.historyEntryIds, activity: queryActivity(completed, next)
           }, next, null, skippedHistorySnapshot)];
+      if (separateBatch && statements?.length) {
+        const summary = createResultTab(crypto.randomUUID(), context, null);
+        summary.batchSummary = summarizeBatch(review.statements, statements);
+        incoming.unshift(summary);
+      }
       showQueryResults(tabId, incoming, append, pendingId);
       await tick();
       const uiEnd = performance.now();
@@ -1733,16 +1780,27 @@
       if (!isCurrentOperation(op)) return;
       const completed = timeline(progress);
       const failedContext = { ...context, activity: queryActivity(completed, null) };
-      const incoming = statements?.length ? batchResultTabs(context, completed, statements, normalized.code === '57014' ? null : normalized) : [];
+      const incoming = statements?.length ? batchResultTabs(
+        context, completed, statements,
+        !separateBatch && normalized.code === '57014' ? null : normalized,
+        separateBatch ? { outcome: 'committed', transactionId: null, affectedRows: null, rowVerb: null } : undefined
+      ) : [];
+      if (separateBatch && statements?.length) {
+        const summary = createResultTab(crypto.randomUUID(), context, null);
+        summary.batchSummary = summarizeBatch(review.statements, statements, normalized);
+        incoming.unshift(summary);
+        setStatus(summary.batchSummary.details);
+      }
       if (normalized.code === '57014') {
         if (incoming.length) showQueryResults(tabId, incoming, append, pendingId);
+        if (incoming[0]?.batchSummary) return;
         setStatus(incoming.length ? `Query cancelled after ${incoming.length} completed ${incoming.length === 1 ? 'statement' : 'statements'}.` : 'Query cancelled.');
       } else if (normalized.connectionFailure === 'connect') {
         const failure = connectBeforeRunError(normalized, context.connectionName);
         if (previousResultId && !append) patchResult(tabId, previousResultId, { error: failure });
         else showQueryResults(tabId, [createResultTab(crypto.randomUUID(), failedContext, null, failure)], append, pendingId);
       } else {
-        if (!incoming.some(item => item.error)) incoming.push(createResultTab(crypto.randomUUID(), failedContext, null, normalized));
+        if (!incoming.some(item => item.error || item.batchSummary)) incoming.push(createResultTab(crypto.randomUUID(), failedContext, null, normalized));
         showQueryResults(tabId, incoming, append, pendingId);
         if (normalized.position && activeTab === tabId && sql === draftSql) {
           const offset = Array.from(target.sql).slice(0, normalized.position - 1).join('').length;
@@ -1951,6 +2009,10 @@
       if (!await confirmConnectionChange(targets.filter(tab => tab.connectionId !== previousId), previousId ?? 'new-connection')) return;
       // Keep the lock until the actual write finishes; timing out an IPC promise
       // would leave its uncancelled write racing a subsequent query.
+      if (previousId) {
+        resetConfirmations(previousId);
+        confirmationRevision++;
+      }
       const saved = await api.saveConnection(connectionForm);
       saveConnectionAppearance(saved.id, connectionAppearanceForm);
       connectionTester.invalidate(saved.id);
@@ -2068,6 +2130,7 @@
     connectionMutation = 'Deleting connection…';
     try {
       await api.deleteConnection(id);
+      resetConfirmations(id);
       connectionTester.invalidate(id);
       await loadConnections();
       connectedIds = new Set([...connectedIds].filter(candidate => candidate !== id));
@@ -3100,6 +3163,7 @@
               onChange={setAutoRollbackFailedTransactions} />
             <p>Catabase always rolls back if the first statement aborts the transaction. Turn this on to also roll back after later failures, discarding all uncommitted changes.</p>
           </section>
+          <RunConfirmationSettings {connections} activeId={tabConnectionId} revision={confirmationRevision} onError={message => flash(message, true)} />
           <ResultLimitSettings limits={settings.resultLimits} disabled={!workspaceLoaded || running || queryPreparing || Boolean(connectionMutation) || closingWorkspace} onSave={saveResultLimits} />
           <section class="settings-card">
             <div class="settings-card-head"><strong>Appearance</strong></div>
@@ -3223,6 +3287,9 @@
         <div id="query-results-panel" class="result-set-panel" role={selectedResult ? 'tabpanel' : undefined}
           aria-labelledby={selectedResult ? `result-set-${selectedResult.id}` : undefined}>
         {#key `${activeTab}:${selectedResult?.id ?? ''}`}
+          {#if selectedResult?.batchSummary && !queryError}
+            <BatchOutcome summary={selectedResult.batchSummary} {themeKey} />
+          {:else}
           <ResultsGrid
             bind:this={resultsGrid}
             result={queryError ? null : result} activity={resultContext?.activity} hasDetails={Boolean(resultContext && (result || queryError || !resultOperation))}
@@ -3324,6 +3391,7 @@
               {/if}
             {/snippet}
           </ResultsGrid>
+          {/if}
         {/key}
         </div>
       </section>
@@ -3366,7 +3434,12 @@
   <DiagnosticDialog report={diagnosticReport} onClose={closeDiagnostics} />
 {/if}
 {#if reconnectReview}
-  <ResumeConnectionDialog {connections} initialConnectionId={reconnectReview.connectionId} {appearances} statements={reconnectReview.statements} {themeKey} locked={focusedConnectionLocked} globalSelection={connectionScope === 'global'} onConfirm={resolveReconnectReview} onClose={() => resolveReconnectReview(null)} />
+  <ResumeConnectionDialog {connections} review={reconnectReview.review} initialConnectionId={reconnectReview.connectionId} {appearances} statements={reconnectReview.review.statements} {themeKey} locked={focusedConnectionLocked} globalSelection={connectionScope === 'global'} onConfirm={resolveReconnectReview} onClose={() => resolveReconnectReview(null)} />
+{/if}
+{#if executionReview}
+  <ExecutionReview connection={executionReview.connection} appearance={appearances[executionReview.connection.id]} review={executionReview.review}
+    {themeKey} onClose={() => resolveExecutionReview('cancel')} onChangeMode={() => resolveExecutionReview('switch')}
+    onConfirm={skip => resolveExecutionReview(skip ? 'skip' : 'run')} />
 {/if}
 {#if batchReview}
   <RunBatchDialog connection={batchReview.connection} appearance={appearances[batchReview.connection.id]} statements={batchReview.statements}

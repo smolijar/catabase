@@ -28,6 +28,14 @@ test('errors and transaction state appear in the copied log', () => {
   assert.match(failed, /Transaction example-transaction · rolled back/);
 });
 
+test('a stopped batch reports earlier commits in the copied log', () => {
+  const log = formatExecutionLog({
+    ...entry, transaction: { id: 'b', status: 'stopped', kind: 'batch', statementCount: 2 }
+  }, 'Bookshop');
+  assert.match(log, /SQL batch b · stopped · earlier commits kept/);
+  assert.doesNotMatch(log, /pending commit|rolled back/);
+});
+
 test('an interrupted clipboard operation includes its known start and outcome', () => {
   const startedAt = '2026-11-23T16:17:30.824Z';
   const summary = activitySummary({

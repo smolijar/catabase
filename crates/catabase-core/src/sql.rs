@@ -428,14 +428,11 @@ pub fn validate_transaction_sql(sql: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn leading_keywords(mut sql: &str, limit: usize) -> Vec<String> {
+pub(crate) fn leading_keywords(mut sql: &str, limit: usize) -> Vec<String> {
     let mut words = Vec::new();
     for _ in 0..limit {
         sql = strip_leading_comments(sql);
-        let end = sql
-            .bytes()
-            .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-            .count();
+        let end = sql_word_len(sql);
         if end == 0 {
             break;
         }

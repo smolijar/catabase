@@ -7,9 +7,9 @@ export const commitModeLabels: Record<CommitMode, string> = {
 };
 
 export const commitModeOptions = [
-  { value: 'auto', label: commitModeLabels.auto, description: 'Successful writes commit immediately outside an open transaction.' },
+  { value: 'auto', label: commitModeLabels.auto, description: 'Run statements in order. Each commits immediately unless you open a transaction.' },
   { value: 'manual', label: commitModeLabels.manual, description: 'The first statement opens a transaction. You choose when to Commit or Rollback.' },
-  { value: 'smart', label: commitModeLabels.smart, description: 'Default. Read-only queries run normally. Writes open a transaction for you to Commit or Rollback.' }
+  { value: 'smart', label: commitModeLabels.smart, description: 'Default. Read-only queries run normally. Writes open a transaction unless PostgreSQL requires a separate run.' }
 ] as const;
 
 const outcomeLabels: Record<CommitOutcome, string> = {

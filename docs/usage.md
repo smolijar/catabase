@@ -77,11 +77,15 @@ Relationships are not inferred from similarly named columns. Derived tables and 
 
 Choose **Commit mode** in the status bar or in Settings. Catabase saves your choice.
 
-- **Auto-commit** commits successful writes immediately outside an open transaction.
-- **Manual commit** opens a transaction on the first statement, including reads. Use **Commit** or **Rollback** to finish it.
-- **Smart commit** is the default. Read-only queries run normally. Writes, including writes inside CTEs, open a transaction. Row locks, unknown functions and SQL that Catabase cannot classify as read-only also open a transaction.
+- **Auto-commit** runs the selected statements one at a time, in order, on the same connection. Outside an open transaction, each successful statement commits immediately. The first error stops the batch. **Earlier changes stay committed**, even if a later statement has a syntax error.
+- **Manual commit** opens a transaction on the first statement, including reads. Use **Commit** or **Rollback** to finish it. If a command requires a separate run, **Switch to Auto-commit** changes the workspace setting. Click **Run** again to execute the SQL.
+- **Smart commit** is the default. Read-only queries run normally. Writes, including writes inside CTEs, open a transaction. Row locks, unknown functions and SQL that Catabase cannot classify as read-only also open a transaction. For commands that must run outside a transaction, such as `CREATE INDEX CONCURRENTLY` or `VACUUM`, Catabase offers to run each command separately. If the selection also contains ordinary statements, split it into separate runs.
 
-Changing modes takes effect on the next transaction. For commands such as `VACUUM`, finish the open transaction and choose **Auto-commit** first. The old Auto TX preference maps to **Smart commit** when on and **Auto-commit** when off.
+Changing modes leaves the current transaction open. Commit or roll it back yourself before running commands that require a separate transaction. Run explicit transaction commands individually. To keep several writes together, run `BEGIN`, run the writes, then choose **Commit** or **Rollback**.
+
+Review the target connection and SQL before an Auto-commit batch or a Smart commit exception runs. **Don’t show this again** skips that warning for the selected connection and mode. Restore either warning in **Settings → Run confirmations**. Editing the connection details resets both warnings.
+
+After a batch runs separately, **Summary** lists the outcome of each statement. If a statement fails, review the committed changes and the remaining SQL before retrying. Check the database first if a connection loss left the outcome unconfirmed. Each attempted statement also has its own result tab.
 
 You can also run `BEGIN`, `COMMIT`/`END` and `ROLLBACK` in the editor. The transaction banner shows elapsed time and offers **Commit** and **Rollback**. Results show whether writes have committed or are pending. History records statements as they finish, including transaction commands and reviewed edits. Entries from the same transaction can be expanded as a group. Groups opened by Smart commit use that label.
 
@@ -101,7 +105,7 @@ Results show their connection, execution time and executed SQL. The grid support
 
 Column headers show compact type information and primary/foreign-key indicators, with details in tooltips. The cell inspector distinguishes SQL NULL, empty text, JSON, arrays and scalar values. PostgreSQL array values use array literals so dimensions, lower bounds and NULL elements can be preserved.
 
-Single-statement results show the actual PostgreSQL enum labels. In a multi-statement batch, PostgreSQL returns values as text and the driver exposes only column names. The grid omits those type badges and the inspector shows **Type unavailable**.
+Single statements and batches run one statement at a time retain column types and PostgreSQL enum labels. For statements sent together in one request, PostgreSQL returns values as text and the driver exposes only column names. The grid omits those type badges and the inspector shows **Type unavailable**.
 
 **Copy** copies the selected cells, or all loaded rows when nothing is selected. Its menu shows the current scope and offers TSV and JSON. If more rows are available, the confirmation also links to **Copy query results…**.
 

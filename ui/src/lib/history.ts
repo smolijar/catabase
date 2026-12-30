@@ -27,7 +27,7 @@ export function transactionLabel(transaction: HistoryTransaction): string {
 }
 
 export function transactionStatus(transaction: HistoryTransaction): string {
-  return ({ active: 'Active', finished: 'Finished', rolledBack: 'Rolled back', interrupted: 'Interrupted · outcome unconfirmed' })[transaction.status];
+  return ({ active: 'Active', finished: 'Finished', stopped: 'Stopped · earlier commits kept', rolledBack: 'Rolled back', interrupted: 'Interrupted · outcome unconfirmed' })[transaction.status];
 }
 
 /** Decimal storage units, matching the KB/MB/GB labels rather than KiB/MiB. */

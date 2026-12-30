@@ -990,3 +990,123 @@ async fn grid_clone_keeps_hidden_values_and_uses_a_new_text_key() -> Result<(), 
     assert_eq!(hidden, "9007199254740993");
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires disposable CATABASE_TEST_POSTGRES_PORT"]
+async fn independent_batches_commit_in_order_and_stop_at_first_error() -> Result<(), Box<dyn Error>>
+{
+    let client = fixture_client().await?;
+    client
+        .batch_execute(
+            "CREATE TEMP TABLE standalone_writes(id int UNIQUE DEFERRABLE INITIALLY DEFERRED)",
+        )
+        .await?;
+    let storage = Storage::in_memory()?;
+    let cache = ReflectionCache::default();
+    let notify = |saved: Result<(), CoreError>| saved.unwrap();
+    let history = StatementHistory::new(&storage, "fixture", &notify).collect_batch_results();
+    // A deferred constraint can fail *after* CommandComplete, when committing.
+    let sql = "INSERT INTO standalone_writes VALUES(1); SELECT 'ž;🙂' FROM generate_series(1,5); INSERT INTO standalone_writes VALUES(1); INSERT INTO standalone_writes VALUES(2)";
+    let error =
+        catabase_core::pg::execute_separately(&client, sql, 0, Some(2), None, &cache, &history)
+            .await
+            .unwrap_err();
+    assert_eq!(error.pg_info().unwrap().code.as_deref(), Some("23505"));
+    let items = history.take_batch_results();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].row_verb, Some("inserted"));
+    let select = items[1].result.as_ref().unwrap();
+    assert_eq!(select.rows.len(), 2);
+    assert!(select.has_more);
+    assert!(items[1].executed_sql.as_ref().unwrap().contains("LIMIT 3"));
+    assert!(items[2].result.is_none());
+    assert_eq!(history.take_saved_ids().len(), 3);
+    let values: Vec<i32> = client
+        .query_one("SELECT array_agg(id) FROM standalone_writes", &[])
+        .await?
+        .get(0);
+    assert_eq!(values, vec![1]);
+
+    let history = StatementHistory::new(&storage, "fixture", &notify).collect_batch_results();
+    let sql = "SELECT 'ž🙂'; -- between\n SELECT missing_column FROM standalone_writes; SELECT 3;";
+    catabase_core::pg::execute_separately(&client, sql, 0, Some(2), None, &cache, &history)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        history.batch_error_position(),
+        Some(Some(
+            sql.split("missing_column").next().unwrap().chars().count() + 1
+        ))
+    );
+    assert_eq!(history.take_batch_results().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable CATABASE_TEST_POSTGRES_PORT"]
+async fn concurrent_indexes_do_not_share_a_transaction_block() -> Result<(), Box<dyn Error>> {
+    let client = fixture_client().await?;
+    let name = format!("catabase_index_{}", uuid::Uuid::new_v4().simple());
+    // Temporary tables bypass PostgreSQL's concurrent index restrictions.
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {name}(job_id bigint, user_id bigint)"
+        ))
+        .await?;
+    let sql = format!(
+        "create index concurrently if not exists {name}_job on {name}(job_id) where job_id is not null;\ncreate unique index concurrently if not exists {name}_user on {name}(user_id) where user_id is not null;"
+    );
+    let storage = Storage::in_memory()?;
+    let notify = |saved: Result<(), CoreError>| saved.unwrap();
+    let history = StatementHistory::new(&storage, "fixture", &notify).collect_batch_results();
+    let cache = ReflectionCache::default();
+    let err = client.batch_execute(&sql).await.unwrap_err();
+    assert_eq!(err.code().unwrap().code(), "25001");
+    let result =
+        catabase_core::pg::execute_separately(&client, &sql, 0, Some(200), None, &cache, &history)
+            .await;
+    let valid: i64 = client
+        .query_one(
+            "SELECT count(*) FROM pg_index WHERE indrelid = $1::text::regclass AND indisvalid AND indisready",
+            &[&name],
+        )
+        .await?
+        .get(0);
+    client.batch_execute(&format!("DROP TABLE {name}")).await?;
+    result?;
+    assert_eq!(valid, 2);
+    let results = history.take_batch_results();
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|r| r.result.is_some()));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable CATABASE_TEST_POSTGRES_PORT"]
+async fn separate_batch_honors_cancel_between_statements() -> Result<(), Box<dyn Error>> {
+    let client = fixture_client().await?;
+    let storage = Storage::in_memory()?;
+    let cancel = AtomicBool::new(false);
+    let notify =
+        |_: Result<(), CoreError>| cancel.store(true, std::sync::atomic::Ordering::Release);
+    let history = StatementHistory::new(&storage, "fixture", &notify).collect_batch_results();
+    let sql = "CREATE TEMP TABLE cancel_batch(id int); INSERT INTO cancel_batch VALUES (1)";
+    let result = catabase_core::pg::execute_separately(
+        &client,
+        sql,
+        0,
+        None,
+        Some(&cancel),
+        &ReflectionCache::default(),
+        &history,
+    )
+    .await;
+    assert!(matches!(result, Err(CoreError::Cancelled(_))));
+    assert_eq!(history.take_batch_results().len(), 1);
+    let n: i64 = client
+        .query_one("SELECT count(*) FROM cancel_batch", &[])
+        .await?
+        .get(0);
+    assert_eq!(n, 0);
+    Ok(())
+}

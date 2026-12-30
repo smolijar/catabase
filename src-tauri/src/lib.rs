@@ -20,7 +20,7 @@ use catabase_core::{
     ApplyUpdatesResult, BatchStatement, ColumnMeta, CommandTimings, CommitMode, ConnectionFields,
     ConnectionInput, ConnectionRecord, ConnectionStats, CoreError, DEFAULT_AUTO_LIMIT_ROWS,
     ForeignKeyLookup, ForeignKeyValues, HistoryPage, HistoryStats, HistoryStorageStats, PgClient,
-    PgErrorInfo, PgPool, PooledPgClient, QueryCancellation, QueryResult, QueryStage,
+    PgErrorInfo, PgPool, PooledPgClient, QueryCancellation, QueryPlan, QueryResult, QueryStage,
     ReflectionCache, ResultLimits, RowKey, RowUpdate, SchemaSnapshot, SchemaTree, Settings,
     SkippedHistorySnapshot, StatementHistory, StatementKind, StatementObserver, StatementRange,
     Storage, TransactionActivity, TransactionActivityTracker, build_connection_url as build_url,
@@ -487,6 +487,7 @@ async fn set_commit_mode(
     let _workspace = state.updates.workspace_operation()?;
     // Changing the policy only affects later executions. It must never commit
     // or roll back the transaction that is already open.
+    let _tx = state.tx.lock().await;
     state.storage.set_commit_mode(mode)?;
     Ok(mode)
 }
@@ -536,6 +537,50 @@ async fn split_sql(
         .collect())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RunReview {
+    plan: QueryPlan,
+    statements: Vec<String>,
+}
+
+#[tauri::command]
+async fn review_query(state: State<'_, AppState>, sql: String) -> Result<RunReview, AppError> {
+    let tx = state.tx.lock().await;
+    let settings = state.storage.get_settings()?;
+    let limits = settings.result_limits;
+    let page_size = limits
+        .auto_limit_enabled
+        .then_some(limits.auto_limit_rows as usize);
+    let statements = split_statements(&sql);
+    let plan = QueryPlan::new(
+        &sql,
+        &statements,
+        settings.commit_mode,
+        tx.as_ref().map(|t| t.history_id.as_str()),
+        page_size,
+    )?;
+    if statements.len() == 1 {
+        return Ok(RunReview {
+            plan,
+            statements: vec![sql],
+        });
+    }
+    let statements = statements
+        .into_iter()
+        .map(|s| {
+            if plan.runs_separately()
+                && let Some(limited) =
+                    page_size.and_then(|size| catabase_core::sql::auto_limit_sql(&s.text, 0, size))
+            {
+                return limited;
+            }
+            s.text
+        })
+        .collect();
+    Ok(RunReview { plan, statements })
+}
+
 fn editor_statement_range(sql: &str, range: StatementRange) -> StatementRange {
     // Monaco offsets are UTF-16 units.
     StatementRange {
@@ -564,6 +609,7 @@ async fn execute_query(
     read_only_replay: Option<bool>,
     capture_batch_results: Option<bool>,
     count_rows: Option<CountRowsRequest>,
+    reviewed_plan: Option<QueryPlan>,
 ) -> Result<QueryExecution, AppError> {
     let _workspace = state.updates.workspace_operation()?;
     let sql = if count_rows.is_some() {
@@ -620,6 +666,7 @@ async fn execute_query(
                 page_size: page_size.map(|rows| rows as usize),
                 read_only_replay,
             },
+            reviewed_plan.as_ref(),
         )
         .await;
 
@@ -664,10 +711,8 @@ async fn execute_query(
                     error.position = position;
                 }
                 error.statements = statements;
-                if error.code.as_deref() == Some("25001")
-                    && state.tx.lock().await.is_some()
-                {
-                    error.hint = Some("This statement must run outside a transaction. Roll back, choose Auto-commit, and run it again.".into());
+                if error.code.as_deref() == Some("25001") && error.hint.is_none() {
+                    error.hint = Some("Finish any open transaction, then run this statement by itself in Auto-commit.".into());
                 }
                 Err(error)
             }
@@ -1296,6 +1341,7 @@ async fn run_query_with_state(
     app: &AppHandle,
     state: &State<'_, AppState>,
     run: QueryRun<'_>,
+    reviewed_plan: Option<&QueryPlan>,
 ) -> Result<QueryExecution, CoreError> {
     validate_transaction_sql(run.sql)?;
     if run.read_only_replay {
@@ -1341,7 +1387,8 @@ async fn run_query_with_state(
             ))
         }
         _ => {
-            let statement_count = split_statements(run.sql).len();
+            let statements = split_statements(run.sql);
+            let statement_count = statements.len();
             if statement_count == 0 {
                 return Err(CoreError::message("No query to execute."));
             }
@@ -1352,14 +1399,24 @@ async fn run_query_with_state(
             let mut tx = cancellation
                 .setup(async { Ok::<_, CoreError>(state.tx.lock().await) })
                 .await?;
-            if maybe_begin_transaction(
-                &state.storage,
-                &mut tx,
-                &run,
-                &cancellation,
-                needs_transaction,
-            )
-            .await?
+            let plan = QueryPlan::new(
+                run.sql,
+                &statements,
+                state.storage.get_settings()?.commit_mode,
+                tx.as_ref().map(|t| t.history_id.as_str()),
+                run.page_size,
+            )?;
+            plan.check_review(reviewed_plan)?;
+            let independent = plan.runs_separately();
+            if !independent
+                && maybe_begin_transaction(
+                    &state.storage,
+                    &mut tx,
+                    &run,
+                    &cancellation,
+                    needs_transaction,
+                )
+                .await?
             {
                 // Show the transaction while the first statement is executing,
                 // without trying to acquire the lock we already hold.
@@ -1423,8 +1480,30 @@ async fn run_query_with_state(
                 None
             };
             run.history.set_transaction(batch_id.clone());
-            let result =
-                execute_with_cancel(&run, &client, run.reflection, run.ssl, &cancellation).await;
+            let separate_batch = independent && statement_count > 1;
+            let result = if separate_batch {
+                let result = cancellation
+                    .run(
+                        &client,
+                        run.ssl,
+                        catabase_core::pg::execute_separately(
+                            &client,
+                            run.sql,
+                            run.offset,
+                            run.page_size,
+                            Some(cancellation.flag()),
+                            run.reflection,
+                            run.history,
+                        ),
+                    )
+                    .await;
+                if let Err(error) = &result {
+                    run.history.interrupted(error);
+                }
+                result
+            } else {
+                execute_with_cancel(&run, &client, run.reflection, run.ssl, &cancellation).await
+            };
             if let Some(id) = batch_id {
                 finish_history(
                     app,
@@ -1434,6 +1513,8 @@ async fn run_query_with_state(
                         "interrupted"
                     } else if result.is_ok() {
                         "finished"
+                    } else if separate_batch {
+                        "stopped"
                     } else {
                         "rolledBack"
                     },
@@ -2144,6 +2225,7 @@ pub fn run() {
             set_pool_size,
             set_result_limits,
             split_sql,
+            review_query,
             test_connection,
             tx_commit,
             tx_rollback,

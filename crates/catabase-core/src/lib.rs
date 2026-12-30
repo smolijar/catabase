@@ -5,6 +5,8 @@ pub use history::{
 };
 pub mod conn_url;
 pub mod error;
+mod execution;
+pub use execution::{QueryPlan, RunRoute};
 mod explain;
 pub mod foreign_key_values;
 pub mod pg;

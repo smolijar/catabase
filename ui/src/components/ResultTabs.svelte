@@ -14,6 +14,11 @@
   let bar: HTMLDivElement;
   let menu: ActionMenu;
   let menuResultId: string | null = null;
+  $: labels = resultLabels(results);
+  function resultLabels(tabs: ResultTab[]) {
+    let number = 0;
+    return tabs.map(tab => tab.batchSummary ? 'Summary' : 'Result ' + (++number));
+  }
   $: items = [
     { id: 'close', label: 'Close', disabled: busyId === menuResultId },
     { id: 'close-all', label: 'Close all', disabled: busy }
@@ -71,11 +76,11 @@
           title={result.error?.message ?? result.context.execution.sql.slice(0, 300)} on:click={() => onSelect(result.id)}
           on:contextmenu={event => openMenu(event, result.id)} on:keydown={event => handleKey(event, result.id)}>
           {#if result.error}<span class="result-error" role="img" aria-label="Failed"><Icon name="close" size={10} /></span>{/if}
-          Result {index + 1}
+          {labels[index]}
           {#if result.pendingChanges.length}<span class="result-edits" role="img" aria-label="Staged edits">●</span>{/if}
         </button>
         {#if activeId === result.id}
-          <button class="close-result" type="button" aria-label={`Close Result ${index + 1}`} title={`Close Result ${index + 1}`}
+          <button class="close-result" type="button" aria-label={`Close ${labels[index]}`} title={`Close ${labels[index]}`}
             disabled={busyId === result.id} on:click={() => onClose(result.id)}><Icon name="close" size={12} /></button>
         {/if}
       </div>

@@ -3,6 +3,7 @@
   import Dropdown from './Dropdown.svelte';
   import Icon from './Icon.svelte';
   import StatementPreviews from './StatementPreviews.svelte';
+  import { reviewDialog, type RunReview } from '../lib/executionReview';
   import type { ConnectionRecord } from '../lib/types';
   import type { ConnectionAppearance } from '../lib/appearance';
 
@@ -11,6 +12,7 @@
   export let appearances: Record<string, ConnectionAppearance>;
   export let statements: string[];
   export let themeKey: string;
+  export let review: RunReview | undefined = undefined;
   export let locked = false;
   export let globalSelection = false;
   export let onConfirm: (connection: ConnectionRecord) => void;
@@ -19,6 +21,7 @@
   let selectedId = initialConnectionId;
   $: statementCount = statements.length;
   $: connection = connections.find(connection => connection.id === selectedId);
+  $: reviewAfterConnect = connection && review && reviewDialog(review, connection, true) === 'execution';
   $: appearance = appearances[selectedId] ?? { color: 'none', environment: '' };
   $: options = connections.map(connection => ({ value: connection.id, label: `${connection.name} (${connection.username})` }));
 
@@ -51,7 +54,7 @@
     <div class="row-actions">
       <!-- svelte-ignore a11y_autofocus (Focus the confirmation action when this dialog opens with an available connection.) -->
       <button class="primary" autofocus={Boolean(connection)} disabled={!connection} on:keydown={preventRepeatedEnter} on:click={() => connection && onConfirm(connection)}>
-        <Icon name="play" size={14} />{statementCount > 2 ? `Connect & run ${statementCount} statements` : 'Connect & run'}
+        <Icon name="play" size={14} />{reviewAfterConnect ? 'Connect & review' : statementCount > 2 ? `Connect & run ${statementCount} statements` : 'Connect & run'}
       </button>
     </div>
   </div>
